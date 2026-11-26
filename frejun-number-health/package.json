@@ -1,0 +1,18 @@
+{
+  "name": "frejun-number-health",
+  "version": "3.0.0",
+  "private": true,
+  "description": "FreJun Number Health Management System — Google Apps Script web app (Suraasa Sales Ops)",
+  "scripts": {
+    "test": "node tests/test.js && node tests/test_pool.js && node tests/test_health.js && node tests/test_auto.js",
+    "login": "clasp login",
+    "push": "clasp push --force",
+    "deploy": "clasp push --force && clasp deploy --deploymentId $DEPLOYMENT_ID --description \"$npm_package_version\"",
+    "build:preview": "node preview/build.js"
+  },
+  "devDependencies": {
+    "@google/clasp": "^2.4.2",
+    "xlsx": "https://cdn.sheetjs.com/xlsx-0.20.3/xlsx-0.20.3.tgz"
+  },
+  "engines": { "node": ">=18" }
+}

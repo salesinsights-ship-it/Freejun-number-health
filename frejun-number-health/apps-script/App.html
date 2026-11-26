@@ -1,0 +1,736 @@
+<script>
+/* Number Health — client. Talks to Api.gs via google.script.run. */
+const S = { boot: null, numbers: null, reps: null, page: 'overview', filters: {}, checkShowDone: false, histTab: 'events' };
+const RL = { ADMIN: 4, OPERATOR: 3, CHECKER: 2, VIEWER: 1 };
+const PAGES = [
+  { id: 'overview', label: 'Overview', ico: '◎' },
+  { id: 'numbers', label: 'FreJun Number Master', ico: '☎' },
+  { id: 'allocation', label: 'Number Allocation', ico: '⇄' },
+  { id: 'health', label: 'Number Health', ico: '♥' },
+  { id: 'spam', label: 'Spam Numbers', ico: '⚠' },
+  { id: 'connectivity', label: 'Connectivity Analytics', ico: '📶' },
+  { id: 'check', label: 'Daily Check', ico: '✓', min: 'CHECKER' },
+  { id: 'history', label: 'Number History', ico: '⟲' },
+  { id: 'remediation', label: 'Remediation Tracker', ico: '⚑' },
+  { id: 'export', label: 'Export Centre', ico: '⇩', min: 'OPERATOR' },
+  { id: 'settings', label: 'Integration Settings', ico: '⚙', min: 'ADMIN' }
+];
+
+/* ---------- helpers ---------- */
+const $ = id => document.getElementById(id);
+const esc = v => String(v === null || v === undefined ? '' : v).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const can = role => S.boot && RL[S.boot.role] >= RL[role];
+function call(fn, ...args) {
+  return new Promise((resolve, reject) => {
+    google.script.run.withSuccessHandler(resolve).withFailureHandler(e => reject(e && e.message ? e : new Error(String(e))))[fn](...args);
+  });
+}
+function toast(msg, err) {
+  const t = $('toast'); t.textContent = msg; t.className = 'toast' + (err ? ' err' : ''); t.style.display = 'block';
+  clearTimeout(t._h); t._h = setTimeout(() => { t.style.display = 'none'; }, err ? 7000 : 3500);
+}
+const fail = e => toast(e.message || String(e), true);
+const MON = ['Jan','Feb','Mar','Apr','May','Jun','Jul','Aug','Sep','Oct','Nov','Dec'];
+function dt(s) { if (!s) return '—'; const m = String(s).match(/^(\d{4})-(\d{2})-(\d{2})(?: (\d{2}):(\d{2}))?/); if (!m) return esc(s); return `${m[3]} ${MON[+m[2]-1]} ${m[1]}${m[4] ? ', ' + m[4] + ':' + m[5] : ''}`; }
+function todayISO() { const d = new Date(Date.now() + 330 * 60000); return d.toISOString().slice(0, 10); }
+function spamPill(n) {
+  const s = n.spamStatus, last = n.lastKnownSpamStatus;
+  if (s === 'TRUE') return '<span class="pill red">Spam</span>';
+  if (s === 'FALSE') return n.everSpam === 'TRUE' ? '<span class="pill green">Cleared</span>' : '<span class="pill green">Not spam</span>';
+  if (!last) return '<span class="pill">Never verified</span>';
+  return `<span class="pill amber">Unknown</span> <span class="small muted">last: ${last === 'TRUE' ? 'spam' : 'not spam'}</span>`;
+}
+function allocPill(s) { return `<span class="pill ${s === 'Assigned' ? 'brand' : s === 'Suspended' ? 'amber' : s === 'Quarantined' ? 'red' : 'green'}">${esc(s)}</span>`; }
+function pushPill(s) {
+  const map = { IN_SYNC: ['green', 'FreJun access ✓'], QUEUED: ['blue', 'Pushing to FreJun'], AWAITING_CONFIRMATION: ['blue', 'Confirming in FreJun'], FAILED: ['red', 'FreJun push failed'], BLOCKED: ['red', 'Not pushed'] };
+  const m = map[s]; return m ? `<span class="pill ${m[0]}">${m[1]}</span>` : '';
+}
+function syncPill(s) {
+  const map = { IN_SYNC: ['green', 'In sync'], PENDING_MANUAL: ['amber', 'Rename pending'], RENAME_QUEUED: ['blue', 'Queued'], AWAITING_CONFIRMATION: ['blue', 'Awaiting confirm'],
+    CONFIRMED_MANUAL: ['green', 'Confirmed (manual)'], PORTAL_NAME_ONLY: ['', 'Name in portal'], FAILED: ['red', 'Failed'], DRIFTED: ['amber', 'Changed outside app'], NOT_ON_FREJUN: ['red', 'Not on FreJun'], NOT_SYNCED: ['', 'Not synced'], 'N/A': ['', '—'] };
+  const m = map[s] || ['', s || '—']; return `<span class="pill ${m[0]}">${esc(m[1])}</span>`;
+}
+const isSpam = n => n.spamStatus === 'TRUE' || (n.spamStatus === 'UNKNOWN' && n.lastKnownSpamStatus === 'TRUE');
+function opts(list, sel, blank) { return (blank !== undefined ? `<option value="">${esc(blank)}</option>` : '') + list.map(v => { const [val, lab] = Array.isArray(v) ? v : [v, v]; return `<option value="${esc(val)}" ${String(val) === String(sel) ? 'selected' : ''}>${esc(lab)}</option>`; }).join(''); }
+const loading = () => '<div class="loading"><span class="spin"></span>Loading…</div>';
+const empty = msg => `<div class="empty">${esc(msg)}</div>`;
+function kpi(label, value, cls, sub) { return `<div class="card kpi ${cls || ''}"><div class="label">${esc(label)}</div><div class="value">${esc(value)}</div>${sub ? `<div class="sub">${esc(sub)}</div>` : ''}</div>`; }
+async function loadNumbers(force) { if (!S.numbers || force) S.numbers = await call('api_numbers'); return S.numbers; }
+async function loadReps(force) { if (!S.reps || force) S.reps = await call('api_reps'); return S.reps; }
+function invalidate() { S.numbers = null; S.reps = null; }
+
+/* ---------- modal & drawer ---------- */
+function openModal(html) { $('modalBox').innerHTML = html; $('modal').classList.add('open'); }
+function closeModal() { $('modal').classList.remove('open'); }
+$('modal').addEventListener('click', e => { if (e.target.id === 'modal') closeModal(); });
+function closeDrawer() { $('drawer').classList.remove('open'); $('drawerBg').classList.remove('open'); }
+$('drawerClose').onclick = closeDrawer; $('drawerBg').onclick = closeDrawer;
+document.addEventListener('keydown', e => { if (e.key === 'Escape') { closeModal(); closeDrawer(); } });
+
+/* ---------- theme ---------- */
+(function () {
+  let t = null; try { t = localStorage.getItem('nh-theme'); } catch (e) {}
+  if (!t) t = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+  document.documentElement.dataset.theme = t;
+  $('themeBtn').onclick = () => {
+    const n = document.documentElement.dataset.theme === 'dark' ? 'light' : 'dark';
+    document.documentElement.dataset.theme = n; try { localStorage.setItem('nh-theme', n); } catch (e) {}
+  };
+})();
+
+/* ---------- navigation ---------- */
+function renderNav() {
+  $('nav').innerHTML = PAGES.filter(p => !p.min || can(p.min)).map(p =>
+    `<button data-p="${p.id}" class="${S.page === p.id ? 'on' : ''}"><span class="ico">${p.ico}</span>${esc(p.label)}</button>`).join('');
+  $('nav').querySelectorAll('button').forEach(b => b.onclick = () => go(b.dataset.p));
+}
+function go(page) {
+  S.page = page; renderNav();
+  $('pageTitle').textContent = PAGES.find(p => p.id === page).label;
+  $('view').innerHTML = loading();
+  const fn = { overview: pgOverview, numbers: pgNumbers, spam: pgSpam, check: pgCheck, allocation: pgAllocation, history: pgHistory, export: pgExport, settings: pgSettings,
+    health: pgHealth, connectivity: pgConnectivity, remediation: pgRemediation }[page];
+  Promise.resolve(fn()).catch(e => { $('view').innerHTML = `<div class="notice red">${esc(e.message)}</div>`; });
+}
+
+/* ---------- All Numbers ---------- */
+async function pgNumbers() {
+  await loadNumbers(true);
+  const f = S.filters.numbers || (S.filters.numbers = { q: '', health: '', spam: '', alloc: '', sort: 'desc' });
+  $('view').innerHTML = `
+  <div class="row" style="margin-bottom:12px">
+    <input type="search" id="nq" placeholder="Search phone number or representative" value="${esc(f.q)}" style="flex:1;min-width:220px">
+    <select id="np">${opts(S.boot.enums.health, f.health, 'All health')}</select>
+    <select id="ns">${opts([['TRUE', 'Spam'], ['FALSE', 'Not spam'], ['CLEARED', 'Cleared'], ['UNKNOWN', 'Unknown'], ['NEVER', 'Never verified']], f.spam, 'All statuses')}</select>
+    <select id="na">${opts(S.boot.enums.allocation, f.alloc, 'All allocation')}</select>
+    <select id="nsort">${opts([['desc', 'Last checked: newest'], ['asc', 'Last checked: oldest']], f.sort)}</select>
+    ${can('OPERATOR') ? `<button class="btn" onclick="syncFrejun()">⟳ Sync FreJun</button><button class="btn" onclick="addNumberModal()">+ Add number</button><button class="btn primary" onclick="importModal()">Bulk import</button>` : ''}
+  </div>
+  <div class="row" style="margin-bottom:6px"><span id="ncount" class="small muted"></span><span class="spacer"></span>
+    ${can('OPERATOR') ? `<div class="row" id="bulkBar"><span class="small muted" id="selCount">0 selected</span>
+      <select id="bulkAct">${opts([['MARK_NOT_SPAM', 'Mark not spam'], ['MARK_SPAM', 'Mark spam'], ['SWAP', 'Swap with clean number'], ['QUARANTINE', 'Quarantine'], ['RETURN_TO_POOL', 'Return to pool'], ['UNASSIGN', 'Unassign'], ['SUSPEND', 'Suspend']], '', 'Bulk action…')}</select>
+      <button class="btn sm primary" id="bulkGo">Apply</button></div>` : ''}</div>
+  <div class="tbl-wrap"><table><thead><tr>${can('OPERATOR') ? '<th><input type="checkbox" id="selAll" aria-label="Select all"></th>' : ''}<th>Number</th><th>FreJun name</th><th>Assigned To</th><th>Truecaller Name</th><th>Spam Status</th><th>Health</th><th>7d AR</th><th class="sort" id="thLast">Last Checked ${f.sort === 'desc' ? '↓' : '↑'}</th><th>Allocation</th><th>Action</th></tr></thead><tbody id="nbody"></tbody></table></div>`;
+  const sel = S.sel || (S.sel = new Set());
+  const draw = () => {
+    const q = f.q.toLowerCase();
+    let rows = S.numbers.filter(n => {
+      if (q && (n.phone + ' ' + n.repName + ' ' + n.repEmail + ' ' + n.portalName).toLowerCase().indexOf(q) < 0) return false;
+      if (f.health && (n.healthStatus || 'Unknown') !== f.health) return false;
+      if (f.alloc && n.allocationStatus !== f.alloc) return false;
+      if (f.spam === 'CLEARED' && !(n.spamStatus === 'FALSE' && n.everSpam === 'TRUE')) return false;
+      if (f.spam === 'NEVER' && n.lastKnownSpamStatus) return false;
+      if (['TRUE', 'FALSE', 'UNKNOWN'].includes(f.spam) && n.spamStatus !== f.spam) return false;
+      return true;
+    });
+    rows.sort((a, b) => { const x = a.lastCheckAttemptAt || '', y = b.lastCheckAttemptAt || ''; return f.sort === 'desc' ? (x < y ? 1 : -1) : (x > y ? 1 : -1); });
+    $('ncount').textContent = rows.length + ' of ' + S.numbers.length + ' numbers';
+    S._visible = rows.map(n => n.id);
+    $('nbody').innerHTML = rows.length ? rows.map(n => `<tr>
+      ${can('OPERATOR') ? `<td><input type="checkbox" class="selRow" data-id="${n.id}" ${sel.has(n.id) ? 'checked' : ''}></td>` : ''}
+      <td class="mono">${esc(n.phone)}</td><td class="small">${esc(n.frejunName) || '—'}</td>
+      <td>${n.repName ? esc(n.repName) : '<span class="muted">—</span>'}</td>
+      <td>${esc(n.truecallerName) || '<span class="muted">—</span>'}</td>
+      <td>${spamPill(n)}</td><td>${healthPill(n.healthStatus)}</td><td>${pctOr(n.answerRate7d)}</td><td>${dt(n.lastVerifiedAt || n.lastCheckAttemptAt)}</td><td>${allocPill(n.allocationStatus)}</td>
+      <td><button class="btn sm" onclick="openNumber('${n.id}')">View</button>${n.actionRequired ? ' <span class="pill amber" title="' + esc(n.actionRequired) + '">!</span>' : ''}</td></tr>`).join('')
+      : `<tr><td colspan="11">${empty(S.numbers.length ? 'No numbers match these filters.' : 'No numbers registered yet — use Bulk import.')}</td></tr>`;
+    document.querySelectorAll('.selRow').forEach(cb => cb.onchange = () => { cb.checked ? sel.add(cb.dataset.id) : sel.delete(cb.dataset.id); upd(); });
+    upd();
+  };
+  const upd = () => { if ($('selCount')) $('selCount').textContent = sel.size + ' selected'; };
+  if ($('selAll')) $('selAll').onchange = e => { (S._visible || []).forEach(id => e.target.checked ? sel.add(id) : sel.delete(id)); draw(); };
+  if ($('bulkGo')) $('bulkGo').onclick = () => bulkRun([...sel], $('bulkAct').value);
+  $('nq').oninput = e => { f.q = e.target.value; draw(); };
+  $('np').onchange = e => { f.health = e.target.value; draw(); };
+  $('ns').onchange = e => { f.spam = e.target.value; draw(); };
+  $('na').onchange = e => { f.alloc = e.target.value; draw(); };
+  $('nsort').onchange = e => { f.sort = e.target.value; pgNumbers(); };
+  $('thLast').onclick = () => { f.sort = f.sort === 'desc' ? 'asc' : 'desc'; pgNumbers(); };
+  draw();
+}
+
+async function syncFrejun() {
+  try { const s = await call('api_verifyNow'); toast('FreJun sync: ' + s.status + (s.seen !== undefined ? ' · ' + s.seen + ' numbers, ' + s.registered + ' new' : ' ' + (s.message || ''))); invalidate(); go(S.page); } catch (e) { fail(e); }
+}
+function addNumberModal() {
+  openModal(`<h2>Add number</h2><div class="grid">
+    <label class="f">Phone number<input type="text" id="anp" placeholder="+91 98765 43210"></label>
+    <p class="small muted">Numbers are normally registered automatically by the FreJun sync. Add one manually only if it is not in FreJun yet.</p>
+    <label class="f">Remarks<input type="text" id="anr"></label>
+    <div class="row"><span class="spacer"></span><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="anSave">Register</button></div></div>`);
+  $('anSave').onclick = async () => {
+    try {
+      const n = await call('api_registerNumber', { phone: $('anp').value, platform: 'FreJun', remarks: $('anr').value });
+      closeModal(); toast('Registered ' + n.phone); invalidate(); go(S.page);
+    } catch (e) { fail(e); }
+  };
+}
+
+/* ---------- import (numbers / checks) ---------- */
+const HEADER_MAP = {
+  phonenumber: 'phone', phone: 'phone', number: 'phone', mobile: 'phone',
+  telephonyplatform: 'platform', platform: 'platform',
+  superdashname: 'superdashName', currentsuperdashname: 'superdashName', frejunname: 'frejunName', currentfrejunname: 'frejunName',
+  representativeemail: 'repEmail', repemail: 'repEmail', assignedrepresentativeemail: 'repEmail', assignedtoemail: 'repEmail',
+  assignmentdate: 'assignmentDate', assignmentdateyyyymmdd: 'assignmentDate', allocationstatus: 'allocationStatus', numberallocationstatus: 'allocationStatus', remarks: 'remarks',
+  spam: 'spam', spamstatus: 'spam', truecallerspamstatus: 'spam', result: 'spam',
+  truecallername: 'truecallerName', name: 'truecallerName', spamcategory: 'spamCategory', category: 'spamCategory'
+};
+function readTable(file) {
+  return new Promise((resolve, reject) => {
+    if (typeof XLSX === 'undefined') return reject(new Error('Spreadsheet library failed to load — check your connection and reload.'));
+    const fr = new FileReader();
+    fr.onerror = () => reject(new Error('Could not read file'));
+    fr.onload = () => {
+      try {
+        const wb = XLSX.read(new Uint8Array(fr.result), { type: 'array', raw: file.name.toLowerCase().endsWith('.csv') });
+        const ws = wb.Sheets[wb.SheetNames[0]];
+        const aoa = XLSX.utils.sheet_to_json(ws, { header: 1, raw: true, defval: '' });
+        if (!aoa.length) return resolve([]);
+        const keys = aoa[0].map(h => HEADER_MAP[String(h).toLowerCase().replace(/[^a-z]/g, '')] || null);
+        if (!keys.includes('phone')) return reject(new Error('No "Phone Number" column found in the first row.'));
+        const rows = aoa.slice(1).filter(r => r.some(v => String(v).trim() !== '')).map(r => {
+          const o = {};
+          keys.forEach((k, i) => {
+            if (!k) return; let v = r[i];
+            if (typeof v === 'number') {
+              if (k === 'assignmentDate') { const p = XLSX.SSF.parse_date_code(v); v = p ? `${p.y}-${String(p.m).padStart(2, '0')}-${String(p.d).padStart(2, '0')}` : String(v); }
+              else v = Number.isInteger(v) ? v.toFixed(0) : String(v);
+            }
+            o[k] = String(v).trim();
+          });
+          if (o.repEmail) o.repEmail = o.repEmail.toLowerCase();
+          if (o.assignmentDate && /^\d{1,2}[\/-]\d{1,2}[\/-]\d{4}$/.test(o.assignmentDate)) { const [d, m, y] = o.assignmentDate.split(/[\/-]/); o.assignmentDate = `${y}-${m.padStart(2, '0')}-${d.padStart(2, '0')}`; }
+          return o;
+        });
+        resolve(rows);
+      } catch (e) { reject(e); }
+    };
+    fr.readAsArrayBuffer(file);
+  });
+}
+/** Every file the app produces goes through here (one place to change download behaviour). */
+function saveFile(filename, blob) {
+  const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename; document.body.appendChild(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+}
+function saveWorkbook(wb, filename) {
+  saveFile(filename, new Blob([XLSX.write(wb, { bookType: 'xlsx', type: 'array' })], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' }));
+}
+function downloadTemplate(kind) {
+  const aoa = kind === 'checks'
+    ? [['Phone Number', 'Spam', 'Truecaller Name', 'Spam Category'], ['+919876543210', 'FALSE', 'Suraasa', ''], ['+919876543211', 'TRUE', 'Teacher Jobs', 'Telemarketing']]
+    : [['Phone Number', 'Telephony Platform', 'Superdash Name', 'FreJun Name', 'Representative Email', 'Assignment Date (YYYY-MM-DD)', 'Allocation Status', 'Remarks'],
+       ['+919876543210', 'FreJun', '', 'Sales Line 1', 'rahul@suraasa.com', todayISO(), '', ''], ['+919876543211', 'Both', 'SD 1', '', '', '', 'Available', '']];
+  const ws = XLSX.utils.aoa_to_sheet(aoa);
+  aoa.forEach((r, i) => { const c = ws[XLSX.utils.encode_cell({ r: i, c: 0 })]; if (c) { c.t = 's'; c.z = '@'; } });
+  ws['!cols'] = aoa[0].map(() => ({ wch: 22 }));
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, 'Template');
+  saveWorkbook(wb, kind === 'checks' ? 'Truecaller_Check_Template.xlsx' : 'Number_Import_Template.xlsx');
+}
+function importModal() {
+  openModal(`<h2>Bulk import numbers</h2>
+    <p class="small muted">Excel (.xlsx) or CSV. Required column: <b>Phone Number</b>. Optional: FreJun Name, Representative Email, Assignment Date (YYYY-MM-DD), Allocation Status, Remarks. Numbers are normalised to +91… format and duplicates are rejected. Reps must exist in Number Allocation › Representatives first.</p>
+    <div class="grid"><input type="file" id="impFile" accept=".csv,.xlsx,.xls">
+    <label class="row small"><input type="checkbox" id="impUpd"> Update numbers that already exist (platform, Superdash name, remarks, assignment)</label>
+    <div id="impOut"></div>
+    <div class="row"><button class="btn sm" onclick="downloadTemplate('numbers')">Download template</button><span class="spacer"></span><button class="btn" onclick="closeModal()">Close</button><button class="btn primary" id="impGo">Import</button></div></div>`);
+  $('impGo').onclick = async () => {
+    const file = $('impFile').files[0]; if (!file) return toast('Choose a file first', true);
+    $('impOut').innerHTML = loading();
+    try {
+      const rows = await readTable(file);
+      const r = await call('api_importNumbers', rows, $('impUpd').checked);
+      invalidate();
+      $('impOut').innerHTML = `<div class="notice ${r.errors.length ? 'amber' : 'green'}">
+        <b>${r.created}</b> created · <b>${r.updated}</b> updated · <b>${r.assigned}</b> assigned · ${r.skippedExisting.length} already registered (skipped) · ${r.duplicatesInFile.length} duplicates in file · ${r.errors.length} errors
+        ${[...r.duplicatesInFile, ...r.errors].length ? '<ul class="small">' + [...r.duplicatesInFile, ...r.errors].slice(0, 50).map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>' : ''}</div>`;
+      if (S.page === 'numbers') pgNumbers();
+    } catch (e) { $('impOut').innerHTML = ''; fail(e); }
+  };
+}
+
+/* ---------- Number detail ---------- */
+async function openNumber(id) {
+  $('drawer').classList.add('open'); $('drawerBg').classList.add('open');
+  $('drawerBody').innerHTML = loading(); $('drawerTitle').textContent = '';
+  try {
+    const d = await call('api_number', id);
+    const n = d.number; S.current = n; $('drawerTitle').textContent = n.phone;
+    const op = can('OPERATOR'), fj = S.boot.frejunConnected;
+    const openOps = d.ops.filter(q => ['PENDING', 'PENDING_MANUAL', 'AWAITING_CONFIRMATION', 'FAILED'].includes(q.status));
+    $('drawerBody').innerHTML = `
+      <div class="row" style="margin-bottom:12px">${spamPill(n)} ${allocPill(n.allocationStatus)} <span class="pill">${esc(n.platform)}</span> ${Util_isFJ(n) ? pushPill(n.frejunPushStatus) : ''}</div>
+      <div class="card" style="margin-bottom:14px"><div class="row"><h3 style="margin:0">Number health</h3><span class="spacer"></span>${healthPill(n.healthStatus)}${n.healthScore !== '' ? ' <span class="small muted">score ' + esc(n.healthScore) + '/100</span>' : ''}</div>
+        <div class="row small" style="margin:8px 0">Reputation: <b>${esc(n.reputationHealth || 'Unknown')}</b> · Connectivity: <b>${esc(n.connectivityHealth || '—')}</b>${n.connectivityScore !== '' ? ' (' + esc(n.connectivityScore) + ')' : ''} · Trend: ${trendPill(n.connectivityTrend)}</div>
+        <div>${signals(n.riskSignals)}</div>
+        <p class="reason">${esc(n.healthReasons || 'Not scored yet — health is computed hourly once FreJun call logs are syncing.')}</p>
+        <div class="tbl-wrap"><table><thead><tr><th></th><th>Today</th><th>Yesterday</th><th>7 days</th><th>Prev 7 days</th><th>30 days</th></tr></thead><tbody>
+          <tr><td>Answer rate</td><td>${pctOr(n.answerRateToday)}</td><td>${pctOr(n.answerRateYesterday)}</td><td><b>${pctOr(n.answerRate7d)}</b></td><td>${pctOr(n.answerRatePrev7d)}</td><td>${pctOr(n.answerRate30d)}</td></tr>
+          <tr><td>Eligible calls</td><td>—</td><td>—</td><td>${esc(n.calls7d) || '0'}</td><td>${esc(n.callsPrev7d) || '0'}</td><td>—</td></tr></tbody></table></div>
+        ${d.daily.length ? `<div id="drawerTrend" style="margin-top:12px"></div>` : ''}
+      </div>
+      <div class="card" style="margin-bottom:14px"><div class="row"><h3 style="margin:0">Connectivity drop — diagnosis</h3><span class="spacer"></span>
+        ${op && S.boot.tcApi ? `<button class="btn sm" onclick="tcNow('${n.id}')">Check Truecaller now</button>` : ''}
+        ${op ? `<button class="btn sm" onclick="diagnoseNow('${n.id}')">Diagnose now</button>` : ''}</div>
+        ${n.diagnosisAt ? `<div class="row small" style="margin:8px 0">Likely cause: <b>${esc(n.diagnosisCause)}</b> · ${dt(n.diagnosisAt)}</div><p class="reason">${esc(n.diagnosisDetail)}</p>`
+          : `<p class="small muted" style="margin:8px 0 0">No sharp drop diagnosed. The hourly run diagnoses a number when its answer rate (yesterday + today) falls to the floor or by half versus the previous 7 days: spam → number changed per SPAM_ACTION (${esc(S.boot.spamAction)}); not spam → number kept and the likely cause reported.</p>`}
+      </div>
+      ${d.cases.length ? `<div class="card" style="margin-bottom:14px"><h3>Remediation</h3>${d.cases.map(c => `<div class="row small" style="padding:6px 0;border-bottom:1px solid var(--line)"><div style="flex:1"><b>${esc(c.status)}</b> · opened ${dt(c.openedAt)} · owner ${esc(c.owner) || 'unassigned'}${c.submissionChannel ? ' · ' + esc(c.submissionChannel) : ''}${c.reviewOutcome ? ' · review: ' + esc(c.reviewOutcome) : ''}</div>${can('OPERATOR') ? `<button class="btn sm" onclick="caseFromDrawer('${c.caseId}')">Update</button>` : ''}</div>`).join('')}</div>` : ''}
+      ${n.allocationStatus === 'Quarantined' ? `<div class="notice small" style="margin-bottom:12px"><b>Quarantined:</b> ${esc(n.quarantineReason)}${n.quarantineUntil ? ' · returns to pool on ' + dt(n.quarantineUntil) + ' if still not spam' : ' · rest starts when Truecaller clears it'}</div>` : ''}
+      ${n.actionRequired ? `<div class="notice amber small" style="margin-bottom:12px"><b>Action required:</b> ${esc(n.actionRequired)}</div>` : ''}
+      <div class="row" style="margin-bottom:14px">
+        ${can('CHECKER') ? `<button class="btn primary sm" onclick="checkModal('${n.id}')">Set spam status</button>` : ''}
+        ${op && n.allocationStatus === 'Assigned' ? `<button class="btn sm ${isSpam(n) ? 'danger' : ''}" onclick="swapModal('${n.id}')">Swap with clean number</button>` : ''}
+        ${op && ['Available', 'Assigned'].includes(n.allocationStatus) && !isSpam(n) ? `<button class="btn sm" onclick="assignModal('${n.id}')">${n.allocationStatus === 'Assigned' ? 'Reassign' : 'Assign'}</button>` : ''}
+        ${op && ['Available', 'Assigned'].includes(n.allocationStatus) ? `<button class="btn sm" onclick="quarantineNum('${n.id}')">Quarantine</button>` : ''}
+        ${op && n.allocationStatus === 'Quarantined' ? `<button class="btn sm good" onclick="releaseNum('${n.id}')">Return to pool</button>` : ''}
+        ${op && n.allocationStatus === 'Assigned' ? `<button class="btn sm" onclick="doAlloc('api_unassign','${n.id}')">Unassign</button>` : ''}
+        ${op ? (n.allocationStatus === 'Suspended' ? `<button class="btn sm" onclick="doAlloc('api_setAllocationStatus','${n.id}','Available')">Make available</button>` : n.allocationStatus !== 'Quarantined' ? `<button class="btn sm danger" onclick="doAlloc('api_setAllocationStatus','${n.id}','Suspended')">Suspend</button>` : '') : ''}
+        ${op && /Spam cleared/.test(n.actionRequired) ? `<button class="btn sm good" onclick="doAlloc('api_restoreAllocationName','${n.id}')">Restore allocation name on FreJun</button>` : ''}
+      </div>
+      ${openOps.length ? `<div class="card" style="margin-bottom:14px"><h3>FreJun name tasks</h3>${openOps.map(q => { const p = JSON.parse(q.payload || '{}'); return `
+        <div class="row small" style="padding:6px 0;border-bottom:1px solid var(--line)"><div style="flex:1">Rename <b>${esc(p.from || '—')}</b> → <b>${esc(p.target)}</b><br><span class="muted">${esc(q.status)} · ${dt(q.createdAt)}${q.lastError ? ' · ' + esc(q.lastError) : ''}</span>
+        ${q.status === 'PENDING_MANUAL' ? '<br><span class="muted">FreJun has no rename API: open FreJun › Virtual numbers › ⋮ › Edit and set the name exactly as shown.</span>' : ''}</div>
+        ${op && fj && ['PENDING_MANUAL', 'AWAITING_CONFIRMATION'].includes(q.status) ? `<button class="btn sm" onclick="verifyNow('${n.id}')">Verify now</button>` : ''}
+        ${op && !fj && q.status === 'PENDING_MANUAL' ? `<button class="btn sm" onclick="confirmManual('${q.opId}','${n.id}')">I renamed it in FreJun</button>` : ''}
+        ${op && q.status === 'FAILED' ? `<button class="btn sm" onclick="retryOp('${q.opId}','${n.id}')">Retry</button>` : ''}</div>`; }).join('')}</div>` : ''}
+      <div class="card" style="margin-bottom:14px"><h3>Details</h3><dl class="kv">
+        ${[['Number ID', n.id], ['FreJun number ID', n.frejunNumberId], ['FreJun assigned user ID', n.frejunUserId], ['FreJun number created', n.frejunCreatedAt], ['Last FreJun sync', dt(n.lastSyncedAt)], ['Portal name (name of record)', n.portalName], ['Name shown in FreJun', n.frejunName], ['FreJun access sync', n.frejunPushStatus], ['Quarantine', n.allocationStatus === 'Quarantined' ? n.quarantineReason + (n.quarantineUntil ? ' · until ' + n.quarantineUntil : '') : ''], ['Superdash name', n.superdashName],
+           ['Truecaller name', n.truecallerName], ['Spam category', n.spamCategory], ['Last verified status', n.lastKnownSpamStatus || 'Never verified'],
+           ['First spam detection', dt(n.firstSpamDetectedAt)], ['Latest spam detection', dt(n.lastSpamDetectedAt)], ['Spam cleared', dt(n.spamClearedAt)],
+           ['Assigned representative', n.repName ? n.repName + ' <' + n.repEmail + '>' : '—'], ['Assignment date', dt(n.assignmentDate)], ['Assignment source', n.assignmentSource],
+           ['FreJun outbound user', n.frejunObservedUser], ['Last verified', dt(n.lastVerifiedAt)], ['Last check attempt', dt(n.lastCheckAttemptAt)],
+           ['Consecutive failures', n.consecutiveFailures], ['Last status change', dt(n.lastStatusChangeAt)], ['Last name change', dt(n.lastNameChangeAt)],
+           ['Integration status', n.integrationStatus], ['Remediation status', n.remediationStatus], ['Last updated by', n.lastUpdatedBy + ' · ' + dt(n.updatedAt)], ['Remarks', n.remarks]]
+          .map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v) || '<span class="muted">—</span>'}</dd>`).join('')}
+      </dl></div>
+      ${op ? `<div class="card" style="margin-bottom:14px"><h3>Edit (audited)</h3><div class="grid" style="grid-template-columns:1fr 1fr">
+        <label class="f" style="grid-column:1/-1">Remarks<input type="text" id="eRk" value="${esc(n.remarks)}"></label></div>
+        <p class="small muted">Remediation status follows the remediation case.</p>
+        <div class="row" style="margin-top:10px">${n.actionRequired ? `<label class="row small"><input type="checkbox" id="eClr"> Clear action required</label>` : ''}<span class="spacer"></span><button class="btn primary sm" id="eSave">Save changes</button></div></div>` : ''}
+      <div class="card" style="margin-bottom:14px"><h3>Verification log</h3>${d.checks.length ? `<div class="tbl-wrap"><table><thead><tr><th>When</th><th>Result</th><th>Name</th><th>Outcome</th><th>By</th></tr></thead><tbody>
+        ${d.checks.map(c => `<tr><td>${dt(c.checkedAt)}</td><td>${esc(c.result)}${c.sourceStatus !== 'OK' ? ' <span class="muted small">(' + esc(c.sourceStatus) + ')</span>' : ''}</td><td>${esc(c.truecallerName)}</td><td class="small">${esc(c.outcome)}</td><td class="small">${esc(c.checkedBy)}</td></tr>`).join('')}</tbody></table></div>` : empty('No checks yet.')}</div>
+      <div class="card"><h3>History</h3>${d.history.length ? `<ul class="timeline">${d.history.map(h => `<li><div class="small muted">${dt(h.timestamp)} · ${esc(h.source)} · ${esc(h.actor)} · ${esc(h.actionStatus)}</div>
+        <div><b>${esc(h.eventType.replace(/_/g, ' ').toLowerCase())}</b></div><div class="small">${esc(h.previousValue) || '—'} → ${esc(h.newValue) || '—'}</div>
+        ${h.apiResponse ? `<div class="small muted">${esc(h.apiResponse)}</div>` : ''}</li>`).join('')}</ul>` : empty('No history.')}</div>`;
+    if (d.daily.length && $('drawerTrend')) Viz.line($('drawerTrend'), 'Daily answer rate (30 days)', d.daily.map(r => ({ x: r.date, y: +r.eligible ? Math.round(1000 * r.answered / r.eligible) / 10 : null, n: +r.eligible })), 'answer rate');
+    if (op) $('eSave').onclick = async () => {
+      const patch = { remarks: $('eRk').value };
+      if ($('eClr') && $('eClr').checked) patch.actionRequired = '';
+      try { await call('api_editNumber', n.id, patch); toast('Saved'); invalidate(); openNumber(n.id); } catch (e) { fail(e); }
+    };
+  } catch (e) { $('drawerBody').innerHTML = `<div class="notice red">${esc(e.message)}</div>`; }
+}
+const Util_isFJ = n => n.platform === 'FreJun' || n.platform === 'Both';
+async function doAlloc(fn, id, arg) {
+  if (fn === 'api_setAllocationStatus' && arg === 'Suspended' && !confirm('Suspend this number? It will be unassigned and skipped by daily monitoring.')) return;
+  try {
+    const r = arg ? await call(fn, id, arg) : await call(fn, id);
+    toast(r && r.changed === false ? 'No change' : 'Done'); invalidate(); openNumber(id); refreshPage();
+  } catch (e) { fail(e); }
+}
+async function verifyNow(id) { try { const s = await call('api_verifyNow'); toast('FreJun sync: ' + (s.status || '') + (s.confirmed !== undefined ? ' · ' + s.confirmed + ' confirmed' : ' ' + (s.message || ''))); invalidate(); openNumber(id); } catch (e) { fail(e); } }
+async function confirmManual(opId, id) {
+  if (!confirm('Confirm you renamed this number in the FreJun dashboard? It will be recorded as manually confirmed (not API-verified).')) return;
+  try { await call('api_confirmManual', opId); toast('Recorded'); invalidate(); openNumber(id); } catch (e) { fail(e); }
+}
+async function retryOp(opId, id) { try { await call('api_retry', opId); toast('Retry started'); if (id) openNumber(id); else refreshPage(); } catch (e) { fail(e); } }
+function refreshPage() { if (['numbers', 'allocation', 'spam', 'overview'].includes(S.page)) go(S.page); }
+
+/* ---------- assignment ---------- */
+async function assignModal(id) {
+  const reps = (await loadReps(true)).filter(r => r.active === 'TRUE');
+  const n = (await loadNumbers()).find(x => x.id === id) || {};
+  openModal(`<h2>${n.allocationStatus === 'Assigned' ? 'Reassign' : 'Assign'} <span class="mono">${esc(n.phone)}</span></h2>
+    ${!n.lastKnownSpamStatus || n.spamStatus === 'UNKNOWN' ? '<div class="notice amber small" style="margin-bottom:10px">No current Truecaller verification for this number — check it before the rep starts calling.</div>' : ''}
+    ${n.repName ? `<p class="small muted">Currently: ${esc(n.repName)} since ${dt(n.assignmentDate)}. The previous assignment is kept in history.</p>` : ''}
+    ${reps.length ? `<div class="grid">
+      <label class="f">Representative<select id="asRep">${opts(reps.map(r => [r.email, r.fullName + ' — ' + r.email]), n.repEmail)}</select></label>
+      <label class="f">Assignment date<input type="date" id="asDate" value="${todayISO()}"></label>
+      <div class="small muted" id="asPrev"></div>
+      <div class="row"><span class="spacer"></span><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="asGo">Assign</button></div></div>`
+      : `<div class="notice">Add representatives first (Number Allocation › Representatives).</div>`}`);
+  if (!reps.length) return;
+  const prev = () => { const r = reps.find(x => x.email === $('asRep').value); const d = $('asDate').value; if (r && d) { const [y, m, dd] = d.split('-'); $('asPrev').textContent = 'Name of record: ' + r.fullName + ' - ' + dd + ' ' + MON[+m - 1] + ' ' + y; } };
+  $('asRep').onchange = prev; $('asDate').oninput = prev; prev();
+  $('asGo').onclick = async () => {
+    try {
+      const r = await call('api_assign', id, $('asRep').value, $('asDate').value);
+      closeModal(); toast(r.changed ? 'Assigned' + (r.push && r.push.status === 'QUEUED' ? ' · pushed to FreJun' : r.push && r.push.status === 'BLOCKED' ? ' · FreJun not updated: ' + r.push.reason : '') + (r.warning ? ' — ' + r.warning : '') : 'Already assigned with this name', r.push && r.push.status === 'BLOCKED');
+      invalidate(); if ($('drawer').classList.contains('open')) openNumber(id); refreshPage();
+    } catch (e) { fail(e); }
+  };
+}
+
+/* ---------- bulk / pool actions ---------- */
+async function bulkRun(ids, action) {
+  if (!action) return toast('Choose a bulk action', true);
+  if (!ids.length) return toast('Select numbers first', true);
+  const params = {};
+  if (action === 'MARK_SPAM') {
+    const name = prompt('Name shown on Truecaller for these numbers (optional):'); if (name === null) return;
+    params.truecallerName = name;
+  }
+  if (['MARK_SPAM', 'MARK_NOT_SPAM', 'QUARANTINE'].includes(action)) {
+    const note = prompt('Note for the audit log (e.g. "Verified in Truecaller app"):', ''); if (note === null) return; params.note = note;
+  }
+  const labels = { MARK_NOT_SPAM: 'Mark not spam', MARK_SPAM: 'Mark spam', SWAP: 'Swap with clean number', QUARANTINE: 'Quarantine', RETURN_TO_POOL: 'Return to pool', UNASSIGN: 'Unassign', SUSPEND: 'Suspend' };
+  if (!confirm(labels[action] + ' for ' + ids.length + ' number(s)?')) return;
+  try {
+    const r = await call('api_bulk', ids, action, params);
+    toast(r.ok + ' done' + (r.failed.length ? ' · ' + r.failed.length + ' failed: ' + r.failed.slice(0, 3).join('; ') : ''), !!r.failed.length);
+    S.sel = new Set(); invalidate(); go(S.page);
+  } catch (e) { fail(e); }
+}
+async function swapModal(id) {
+  openModal(loading());
+  try {
+    const n = (await loadNumbers(true)).find(x => x.id === id);
+    const cands = await call('api_swapCandidates', id);
+    openModal(`<h2>Swap <span class="mono">${esc(n.phone)}</span></h2>
+      <p class="small muted">${esc(n.repName)} loses this number (it is quarantined and removed in FreJun) and gets the clean number you pick, named "${esc(n.repName)} - ${dt(todayISO())}". Only numbers verified <b>not spam</b> recently are offered.</p>
+      ${isSpam(n) ? `<div class="notice red small" style="margin-bottom:10px">Truecaller: spam${n.truecallerName ? ' — "' + esc(n.truecallerName) + '"' : ''}</div>` : ''}
+      ${cands.length ? `<label class="f">Replacement number<select id="swR">${opts(cands.map(c => [c.id, c.phone + ' · ' + c.platform + ' · verified ' + dt(c.lastVerifiedAt) + (c.everSpam === 'TRUE' ? ' · previously spam' : '')]), cands[0].id)}</select></label>`
+        : `<div class="notice amber">No clean, recently verified number is available on ${esc(n.platform)}. Verify available numbers in Daily Check, or quarantine only.</div>`}
+      <div class="row" style="margin-top:14px"><button class="btn danger" id="swQ">Quarantine only</button><span class="spacer"></span><button class="btn" onclick="closeModal()">Cancel</button>
+        ${cands.length ? '<button class="btn primary" id="swGo">Swap number</button>' : ''}</div>`);
+    const done = r => { closeModal(); toast(r.replacement ? 'Swapped: ' + n.repName + ' now has ' + r.replacement.phone : 'Quarantined ' + n.phone); invalidate(); if ($('drawer').classList.contains('open')) openNumber(id); refreshPage(); };
+    if ($('swGo')) $('swGo').onclick = async () => { try { done(await call('api_swap', id, $('swR').value, false)); } catch (e) { fail(e); } };
+    $('swQ').onclick = async () => { if (!confirm('Take ' + n.phone + ' away from ' + n.repName + ' without giving a replacement?')) return; try { done(await call('api_swap', id, null, true)); } catch (e) { fail(e); } };
+  } catch (e) { closeModal(); fail(e); }
+}
+async function quarantineNum(id) {
+  const reason = prompt('Reason for quarantine (shown in history):', 'Manual quarantine'); if (reason === null) return;
+  try { await call('api_quarantine', id, reason); toast('Quarantined'); invalidate(); if ($('drawer').classList.contains('open')) openNumber(id); refreshPage(); } catch (e) { fail(e); }
+}
+async function releaseNum(id) {
+  try { await call('api_release', id, false); toast('Returned to pool'); }
+  catch (e) {
+    if (!/NOT SPAM/.test(e.message) || !confirm(e.message + '\n\nReturn it anyway? (recorded as forced)')) return fail(e);
+    try { await call('api_release', id, true); toast('Returned to pool (forced)'); } catch (e2) { return fail(e2); }
+  }
+  invalidate(); if ($('drawer').classList.contains('open')) openNumber(id); refreshPage();
+}
+
+/* ---------- Spam Numbers ---------- */
+async function pgSpam() {
+  const [d, nums] = await Promise.all([call('api_dashboard'), loadNumbers(true)]);
+  const k = d.kpi;
+  const tab = S.filters.spamTab || 'current';
+  const list = nums.filter(n => tab === 'current' ? isSpam(n) : tab === 'cleared' ? (n.everSpam === 'TRUE' && !isSpam(n)) : (n.everSpam === 'TRUE' || isSpam(n)))
+    .sort((a, b) => (b.lastSpamDetectedAt || '') > (a.lastSpamDetectedAt || '') ? 1 : -1);
+  $('view').innerHTML = `
+  <div class="row" style="margin-bottom:14px"><p class="muted" style="margin:0;flex:1">Spam status comes from the daily Truecaller check. Unknown never counts as safe.</p>
+    ${can('OPERATOR') ? '<button class="btn primary lg" onclick="exportModal()">⇩ Export Spam Numbers</button>' : ''}</div>
+  <div class="grid kpis">
+    ${kpi('Total FreJun numbers', k.total)}${kpi('Total spam numbers', k.spam, 'red')}${kpi('Newly detected spam', k.newSpam, 'red', 'last ' + d.windowDays + ' days')}
+    ${kpi('Previously detected spam', k.previousSpam, 'amber', 'still spam')}${kpi('Cleared spam', k.cleared, 'green')}${kpi('Under review', k.underReview, 'amber')}
+    ${kpi('Declining connectivity', k.declining, k.declining ? 'amber' : 'green')}${kpi('Unknown reputation', k.unknownReputation, 'amber')}${kpi('Awaiting remediation', k.awaitingRemediation, k.awaitingRemediation ? 'red' : 'green')}
+  </div>
+  <div class="tabs" style="margin-top:16px">${[['current', 'Currently spam'], ['cleared', 'Cleared'], ['all', 'All ever-spam']].map(([v, l]) => `<button class="${tab === v ? 'on' : ''}" onclick="S.filters.spamTab='${v}';pgSpam()">${l}</button>`).join('')}</div>
+  <div class="tbl-wrap"><table><thead><tr><th>Phone Number</th><th>Assigned Representative</th><th>Assignment Date</th><th>Truecaller Name</th><th>Spam Status</th><th>First Detection</th><th>Last Verified</th><th>7-Day AR</th><th>Prev 7-Day AR</th><th>Connectivity Trend</th><th>Health Status</th><th>Allocation</th><th>Remediation</th><th></th></tr></thead><tbody>
+  ${list.length ? list.map(n => `<tr><td class="mono">${esc(n.phone)}</td><td>${esc(n.repName) || '—'}</td><td>${dt(n.assignmentDate)}</td><td>${esc(n.truecallerName) || '—'}</td>
+    <td>${spamPill(n)}</td><td>${dt(n.firstSpamDetectedAt)}</td><td>${dt(n.lastVerifiedAt)}</td><td>${pctOr(n.answerRate7d)}</td><td>${pctOr(n.answerRatePrev7d)}</td><td>${trendPill(n.connectivityTrend)}</td><td>${healthPill(n.healthStatus)}</td>
+    <td>${allocPill(n.allocationStatus)}${n.allocationStatus === 'Assigned' && isSpam(n) && can('OPERATOR') ? ` <button class="btn sm danger" onclick="swapModal('${n.id}')">Swap</button>` : ''}</td><td>${esc(n.remediationStatus) || '—'}</td>
+    <td><button class="btn sm" onclick="openNumber('${n.id}')">View</button></td></tr>`).join('') : `<tr><td colspan="14">${empty('No numbers in this view.')}</td></tr>`}
+  </tbody></table></div>`;
+}
+
+/* ---------- Daily Check ---------- */
+async function pgCheck() {
+  const d = await call('api_checkList');
+  const c = d.cycle;
+  const done = d.list.filter(x => x.today && x.today.status === 'OK').length;
+  const pct = Math.round(100 * done / Math.max(1, d.list.length));
+  $('view').innerHTML = `
+  <div class="notice" style="margin-bottom:14px">Search each number in the <b>Truecaller app</b>, then record exactly what it shows. Tap <b>Not spam</b>, <b>Spam</b> (add the name and category) or <b>Couldn't verify</b>.
+    Numbers left unchecked at ${d.cutoffHour}:00 IST are marked <b>Unknown</b> (never treated as safe).</div>
+  <div class="card" style="margin-bottom:14px"><div class="row">
+    <div style="flex:1;min-width:220px">${c ? `<b>Cycle ${esc(c.cycleId)}</b> · ${esc(c.status)}<div class="progress" style="margin-top:8px"><div style="width:${pct}%"></div></div><div class="small muted" style="margin-top:4px">${done} of ${d.list.length} verified</div>`
+      : `<b>Today's check hasn't opened yet</b><div class="small muted">It opens automatically at ${S.boot.monitorHour}:00 IST. Results recorded now are logged as an ad-hoc check.</div>`}</div>
+    ${!c ? `<button class="btn primary" onclick="openCycleNow()">Open today's check now</button>` : ''}
+    ${can('OPERATOR') ? `<button class="btn" onclick="checkUploadModal()">Upload results</button>` : ''}
+    ${can('OPERATOR') && c && c.status === 'OPEN' ? `<button class="btn danger" onclick="closeCycleNow()">Close check now</button>` : ''}
+  </div></div>
+  <div class="row" style="margin-bottom:10px"><input type="search" id="cq" placeholder="Search number or rep" style="flex:1"><label class="row small"><input type="checkbox" id="cShow" ${S.checkShowDone ? 'checked' : ''}> Show already checked</label></div>
+  <div class="check-list" id="clist"></div>`;
+  const draw = () => {
+    const q = ($('cq').value || '').toLowerCase();
+    const rows = d.list.filter(x => (S.checkShowDone || !(x.today && x.today.status === 'OK')) && (!q || (x.phone + ' ' + x.repName).toLowerCase().includes(q)));
+    $('clist').innerHTML = rows.length ? rows.map(x => `
+      <div class="card chk ${x.today && x.today.status === 'OK' ? 'done' : ''}" id="ck_${x.id}">
+        <div><div class="row"><b class="mono" style="font-size:15px">${esc(x.phone)}</b><button class="btn sm" onclick="copyNum('${esc(x.phone)}')">Copy</button></div>
+          ${x.priority === 0 ? '<div><span class="pill amber">Check first: connectivity dropped</span></div>' : ''}
+          <div class="small muted">${x.repName ? esc(x.repName) + ' · ' : ''}last: ${x.lastKnown === 'TRUE' ? '<span class="pill red">spam</span>' : x.lastKnown === 'FALSE' ? 'not spam' : 'never verified'}</div>
+          ${x.today ? `<div class="small">Today: <b>${esc(x.today.result)}</b> by ${esc(x.today.by)} at ${dt(x.today.at).split(', ')[1] || ''}</div>` : ''}</div>
+        <div class="row"><input type="text" id="cn_${x.id}" placeholder="${x.truecallerName ? 'Name now shown (last: ' + esc(x.truecallerName) + ')' : 'Name shown on Truecaller'}" value="" style="flex:1;min-width:150px">
+          <select id="cc_${x.id}">${opts(S.boot.enums.categories, x.spamCategory, 'Category (if spam)')}</select></div>
+        <div class="actions"><button class="btn good" onclick="submitCheck('${x.id}','FALSE')">Not spam</button><button class="btn danger" onclick="submitCheck('${x.id}','TRUE')">Spam</button><button class="btn sm" onclick="submitCheck('${x.id}','UNKNOWN')">Couldn't verify</button></div>
+      </div>`).join('') : empty(d.list.length ? 'All numbers are checked for today. 🎉' : 'No active numbers to check.');
+  };
+  $('cq').oninput = draw; $('cShow').onchange = e => { S.checkShowDone = e.target.checked; draw(); };
+  S._checkData = d; S._checkDraw = draw; draw();
+}
+function copyNum(p) { (navigator.clipboard ? navigator.clipboard.writeText(p) : Promise.reject()).then(() => toast('Copied ' + p)).catch(() => toast(p)); }
+async function submitCheck(id, result) {
+  const input = { result, truecallerName: $('cn_' + id).value.trim(), spamCategory: result === 'TRUE' ? $('cc_' + id).value : '' };
+  if (result === 'TRUE' && !input.truecallerName) { $('cn_' + id).focus(); return toast('Type the name Truecaller shows for this number before marking it spam', true); }
+  if (result === 'UNKNOWN') { const why = prompt('Why could it not be verified? (e.g. Truecaller did not load)'); if (why === null) return; input.error = why || 'Could not verify'; }
+  const card = $('ck_' + id); card.style.opacity = .5;
+  try {
+    const r = await call('api_submitCheck', id, input);
+    const msgs = { NEW_SPAM: '🚨 New spam recorded — Slack alerted', CLEARED: '✅ Spam cleared — Slack alerted', STILL_SPAM: r.nameChanged ? 'Still spam — name change alerted' : 'Still spam (no new alert)', NOT_SPAM: 'Recorded: not spam', FAILED: 'Recorded as unknown' };
+    toast(msgs[r.outcome] + (r.poolAction ? ' · ' + r.poolAction : ''));
+    const item = S._checkData.list.find(x => x.id === id);
+    item.today = { result: r.outcome === 'FAILED' ? 'UNKNOWN' : result, by: S.boot.email, at: new Date(Date.now() + 330 * 60000).toISOString().replace('T', ' ').slice(0, 16), status: r.outcome === 'FAILED' ? 'FAILED' : 'OK' };
+    item.lastKnown = r.number.lastKnownSpamStatus; item.truecallerName = r.number.truecallerName;
+    invalidate(); S._checkDraw();
+    const done = S._checkData.list.filter(x => x.today && x.today.status === 'OK').length;
+    const bar = document.querySelector('.progress > div'); if (bar) bar.style.width = Math.round(100 * done / S._checkData.list.length) + '%';
+  } catch (e) { card.style.opacity = 1; fail(e); }
+}
+async function openCycleNow() { try { await call('api_openCycle'); toast('Check opened'); pgCheck(); } catch (e) { fail(e); } }
+async function closeCycleNow() {
+  if (!confirm('Close today\'s check now? Unchecked numbers become UNKNOWN and the daily summary is posted to Slack.')) return;
+  try { await call('api_finaliseCycle'); toast('Check closed — summary posted'); pgCheck(); } catch (e) { fail(e); }
+}
+function checkUploadModal() {
+  openModal(`<h2>Upload Truecaller results</h2>
+    <p class="small muted">Columns: <b>Phone Number</b>, <b>Spam</b> (TRUE / FALSE / UNKNOWN), Truecaller Name, Spam Category. Use this for results collected offline or exported from an authorised source. Each row is processed exactly like a tap on the check screen.</p>
+    <div class="grid"><input type="file" id="cuFile" accept=".csv,.xlsx,.xls"><div id="cuOut"></div>
+    <div class="row"><button class="btn sm" onclick="downloadTemplate('checks')">Download template</button><span class="spacer"></span><button class="btn" onclick="closeModal()">Close</button><button class="btn primary" id="cuGo">Upload</button></div></div>`);
+  $('cuGo').onclick = async () => {
+    const f = $('cuFile').files[0]; if (!f) return toast('Choose a file', true);
+    $('cuOut').innerHTML = loading();
+    try {
+      const rows = await readTable(f); const r = await call('api_importChecks', rows);
+      $('cuOut').innerHTML = `<div class="notice ${r.errors.length ? 'amber' : 'green'}"><b>${r.recorded}</b> results recorded · ${r.errors.length} errors${r.errors.length ? '<ul class="small">' + r.errors.slice(0, 50).map(x => '<li>' + esc(x) + '</li>').join('') + '</ul>' : ''}</div>`;
+      invalidate(); if (S.page === 'check') pgCheck();
+    } catch (e) { $('cuOut').innerHTML = ''; fail(e); }
+  };
+}
+function checkModal(id) {
+  const n = (S.current && S.current.id === id ? S.current : (S.numbers || []).find(x => x.id === id)) || {};
+  openModal(`<h2>Set spam status</h2><p class="small muted">Recorded as a manual override with your name and note. Spam numbers leave the pool; assigned ones get a swap recommendation.</p><p class="mono">${esc(n.phone || '')}</p><div class="grid">
+    <label class="f">Result<select id="mcR">${opts([['FALSE', 'Not spam'], ['TRUE', 'Spam'], ['UNKNOWN', "Couldn't verify"]], '')}</select></label>
+    <label class="f">Name shown on Truecaller<input type="text" id="mcN" value="${esc(n.truecallerName || '')}"></label>
+    <label class="f">Spam category<select id="mcC">${opts(S.boot.enums.categories, n.spamCategory, '—')}</select></label>
+    <label class="f">Note for the audit log<input type="text" id="mcE" placeholder="e.g. Checked in Truecaller app / rep complaint"></label>
+    <div class="row"><span class="spacer"></span><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="mcGo">Record</button></div></div>`);
+  $('mcGo').onclick = async () => {
+    const result = $('mcR').value;
+    try {
+      const r = await call('api_submitCheck', id, { result, truecallerName: $('mcN').value, spamCategory: result === 'TRUE' ? $('mcC').value : '', error: $('mcE').value, override: true });
+      closeModal(); toast('Recorded: ' + r.outcome.replace('_', ' ').toLowerCase() + (r.poolAction ? ' · ' + r.poolAction : '')); invalidate(); openNumber(id); refreshPage();
+    } catch (e) { fail(e); }
+  };
+}
+
+/* ---------- Allocation ---------- */
+async function pgAllocation() {
+  const [nums, reps, pool] = await Promise.all([loadNumbers(true), loadReps(true), call('api_pool')]);
+  const f = S.filters.alloc || (S.filters.alloc = { q: '', status: '' });
+  const op = can('OPERATOR');
+  const ps = pool.summary, pset = pool.settings;
+  const byRep = reps.filter(r => r.active === 'TRUE').map(r => ({ r, list: nums.filter(n => n.repEmail === r.email && n.allocationStatus === 'Assigned') })).filter(x => x.list.length);
+  S._spamWithReps = pool.spamWithReps.map(n => n.id);
+  $('view').innerHTML = `
+  <div class="notice small" style="margin-bottom:14px">FreJun can't rename numbers, so <b>this portal is the name of record</b>. Who can dial from a number is controlled by assignment: assigning, swapping or quarantining here ${pset.push ? '<b>updates FreJun automatically</b> (confirmed by read-back)' : '<b>will update FreJun once the FreJun API is connected</b>'}. New spam: <b>${esc(pset.spamAction.replace('_', ' ').toLowerCase())}</b> · rest period ${pset.restDays} days.</div>
+  <div class="grid kpis" style="margin-bottom:14px">
+    ${kpi('Clean pool', ps.cleanAvailable, ps.cleanAvailable < ps.minAvailable ? 'amber' : 'green', 'verified, available · min ' + ps.minAvailable)}
+    ${kpi('Available, not verified', ps.availableUnverified + ps.availableStale, 'amber', 'verify before use')}
+    ${kpi('Assigned', ps.assigned, 'accent')}${kpi('Spam still with reps', ps.spamWithReps, ps.spamWithReps ? 'red' : 'green')}
+    ${kpi('Quarantined', ps.quarantined, '', ps.resting + ' resting')}${kpi('Suspended', ps.suspended)}
+  </div>
+  ${pool.spamWithReps.length ? `<div class="card" style="margin-bottom:14px;border-color:var(--red)"><div class="row"><h3 style="margin:0">Spam numbers still with representatives (${pool.spamWithReps.length})</h3><span class="spacer"></span>
+      ${op ? `<button class="btn sm danger" onclick="bulkRun(S._spamWithReps, 'SWAP')">Swap all with clean numbers</button>` : ''}</div>
+    <div class="tbl-wrap" style="margin-top:10px"><table><thead><tr><th>Number</th><th>Representative</th><th>Truecaller name</th><th>Detected</th><th></th></tr></thead><tbody>
+    ${pool.spamWithReps.map(n => `<tr><td class="mono">${esc(n.phone)}</td><td>${esc(n.repName)}</td><td>${esc(n.truecallerName) || '—'}</td><td>${dt(n.lastSpamDetectedAt)}</td>
+      <td>${op ? `<button class="btn sm danger" onclick="swapModal('${n.id}')">Swap</button>` : ''} <button class="btn sm" onclick="openNumber('${n.id}')">View</button></td></tr>`).join('')}</tbody></table></div></div>` : ''}
+  ${pool.quarantined.length ? `<div class="card" style="margin-bottom:14px"><h3>Quarantined (${pool.quarantined.length})</h3><div class="tbl-wrap"><table><thead><tr><th>Number</th><th>Reason</th><th>Spam status</th><th>Returns to pool</th><th></th></tr></thead><tbody>
+    ${pool.quarantined.map(n => `<tr><td class="mono">${esc(n.phone)}</td><td class="wrap small">${esc(n.quarantineReason)}</td><td>${spamPill(n)}</td><td>${n.quarantineUntil ? dt(n.quarantineUntil) : '<span class="muted small">after spam clears + ' + pset.restDays + ' days</span>'}</td>
+      <td>${op ? `<button class="btn sm good" onclick="releaseNum('${n.id}')">Return to pool</button>` : ''} <button class="btn sm" onclick="openNumber('${n.id}')">View</button></td></tr>`).join('')}</tbody></table></div></div>` : ''}
+  <div class="card" style="margin-bottom:14px"><h3>Numbers by representative</h3>${byRep.length ? `<div class="tbl-wrap"><table><thead><tr><th>Representative</th><th>Numbers (name of record)</th></tr></thead><tbody>
+    ${byRep.map(x => `<tr><td>${esc(x.r.fullName)}<div class="small muted">${esc(x.r.email)}</div></td><td class="wrap">${x.list.map(n => `<div class="row small" style="margin:2px 0"><span class="mono">${esc(n.phone)}</span> ${spamPill(n)} ${Util_isFJ(n) ? pushPill(n.frejunPushStatus) : ''} <span class="muted">${esc(n.allocationName)}</span></div>`).join('')}</td></tr>`).join('')}
+  </tbody></table></div>` : empty('No assignments yet.')}</div>
+  <div class="card" style="margin-bottom:14px"><div class="row"><h3 style="margin:0">Representatives (${reps.length})</h3><span class="spacer"></span>${op ? '<button class="btn sm" onclick="repModal()">+ Add representative</button>' : ''}</div>
+    <p class="small muted">Full names here are used for the naming convention "Full Name - DD MMM YYYY". FreJun users are added automatically when the FreJun sync sees them.</p>
+    ${reps.length ? `<div class="tbl-wrap"><table><thead><tr><th>Full name</th><th>Email</th><th>Team</th><th>Slack</th><th>Active</th><th>Numbers</th><th>Source</th><th></th></tr></thead><tbody>
+      ${reps.map(r => `<tr><td>${esc(r.fullName)}</td><td>${esc(r.email)}</td><td>${esc(r.team) || '—'}</td><td class="small">${r.slackUserId ? '<span class="mono">' + esc(r.slackUserId) + '</span>' : '<span class="muted">name only</span>'}</td><td>${r.active === 'TRUE' ? '<span class="pill green">Active</span>' : '<span class="pill">Inactive</span>'}</td>
+        <td>${nums.filter(n => n.repEmail === r.email && n.allocationStatus === 'Assigned').length}</td><td class="small">${esc(r.source)}</td>
+        <td>${op ? `<button class="btn sm" onclick="repModal('${esc(r.email)}')">Edit</button>` : ''}</td></tr>`).join('')}</tbody></table></div>` : empty('No representatives yet.')}
+  </div>
+  <div class="row" style="margin-bottom:10px"><input type="search" id="aq" placeholder="Search number or rep" value="${esc(f.q)}" style="flex:1"><select id="as">${opts(S.boot.enums.allocation, f.status, 'All statuses')}</select></div>
+  <div class="tbl-wrap"><table><thead><tr><th>Number</th><th>Platform</th><th>Status</th><th>Representative</th><th>Assigned</th><th>Allocation name</th><th>FreJun access</th><th>Actions</th></tr></thead><tbody id="abody"></tbody></table></div>`;
+  const draw = () => {
+    const q = f.q.toLowerCase();
+    const rows = nums.filter(n => (!f.status || n.allocationStatus === f.status) && (!q || (n.phone + ' ' + n.repName + ' ' + n.repEmail).toLowerCase().includes(q)));
+    $('abody').innerHTML = rows.length ? rows.map(n => `<tr><td class="mono">${esc(n.phone)}</td><td>${esc(n.platform)}</td><td>${allocPill(n.allocationStatus)}${isSpam(n) ? ' <span class="pill red">spam</span>' : ''}</td>
+      <td>${esc(n.repName) || '—'}</td><td>${dt(n.assignmentDate)}</td><td>${esc(n.allocationName) || '—'}</td>
+      <td>${Util_isFJ(n) ? (pushPill(n.frejunPushStatus) || '<span class="muted small">—</span>') : '<span class="muted">n/a</span>'}</td>
+      <td>${op && ['Available', 'Assigned'].includes(n.allocationStatus) && !isSpam(n) ? `<button class="btn sm primary" onclick="assignModal('${n.id}')">${n.allocationStatus === 'Assigned' ? 'Reassign' : 'Assign'}</button>` : ''}${op && n.allocationStatus === 'Assigned' && isSpam(n) ? `<button class="btn sm danger" onclick="swapModal('${n.id}')">Swap</button>` : ''} <button class="btn sm" onclick="openNumber('${n.id}')">View</button></td></tr>`).join('')
+      : `<tr><td colspan="8">${empty('No numbers match.')}</td></tr>`;
+  };
+  $('aq').oninput = e => { f.q = e.target.value; draw(); };
+  $('as').onchange = e => { f.status = e.target.value; draw(); };
+  draw();
+}
+function repModal(email) {
+  const r = (S.reps || []).find(x => x.email === email) || {};
+  openModal(`<h2>${email ? 'Edit' : 'Add'} representative</h2><div class="grid">
+    <label class="f">Email<input type="email" id="rE" value="${esc(r.email || '')}" ${email ? 'disabled' : ''}></label>
+    <label class="f">Full name<input type="text" id="rN" value="${esc(r.fullName || '')}" placeholder="Rahul Sharma"></label>
+    <label class="f">Team<input type="text" id="rT" value="${esc(r.team || '')}"></label>
+    <label class="f">Slack member ID<input type="text" id="rS" value="${esc(r.slackUserId || '')}" placeholder="U04ABC123"><span class="small muted">For the @mention in the reps group when their number changes. Slack profile › ⋮ › Copy member ID.</span></label>
+    <label class="row small"><input type="checkbox" id="rA" ${r.active !== 'FALSE' ? 'checked' : ''}> Active</label>
+    <p class="small muted">Changing a full name does not rename numbers already assigned — reassign them to apply the new name.</p>
+    <div class="row"><span class="spacer"></span><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="rGo">Save</button></div></div>`);
+  $('rGo').onclick = async () => {
+    try { await call('api_upsertRep', { email: $('rE').value, fullName: $('rN').value, team: $('rT').value, slackUserId: $('rS').value, active: $('rA').checked }); closeModal(); toast('Saved'); S.reps = null; pgAllocation(); } catch (e) { fail(e); }
+  };
+}
+
+async function diagnoseNow(id) {
+  try {
+    const r = await call('api_diagnose', id); const d = r.diagnosis;
+    toast((d.spam ? 'Spam: ' : '') + d.causeLabel + ' — ' + d.action); invalidate(); openNumber(id);
+  } catch (e) { fail(e); }
+}
+async function tcNow(id) {
+  try {
+    const r = await call('api_checkTruecallerNow', id);
+    toast(r.lookup.sourceStatus === 'OK' ? (r.lookup.result === 'TRUE' ? 'SPAM on Truecaller' : 'Not spam on Truecaller') + (r.poolAction ? ' — ' + r.poolAction : '') : 'Lookup failed: ' + r.lookup.error, r.lookup.sourceStatus !== 'OK');
+    invalidate(); openNumber(id);
+  } catch (e) { fail(e); }
+}
+
+/* ---------- History ---------- */
+async function pgHistory() {
+  const tab = S.histTab;
+  const f = S.filters.hist || (S.filters.hist = { q: '', eventType: '', from: '', to: '' });
+  const head = `<div class="tabs">${[['events', 'Audit log'], ['ops', 'Sync operations']].map(([v, l]) => `<button class="${tab === v ? 'on' : ''}" onclick="S.histTab='${v}';go('history')">${l}</button>`).join('')}</div>`;
+  if (tab === 'ops') {
+    const ops = await call('api_queue');
+    $('view').innerHTML = head + `<p class="small muted">Outbound operations with retry and backoff. FreJun renames stay <b>PENDING_MANUAL</b> until the FreJun sync reads the new name back (FreJun has no rename API).</p>
+    <div class="tbl-wrap"><table><thead><tr><th>Created</th><th>Number</th><th>Operation</th><th>Detail</th><th>Status</th><th>Attempts</th><th>Next / last</th><th>Last error</th><th></th></tr></thead><tbody>
+    ${ops.length ? ops.map(q => { const p = JSON.parse(q.payload || '{}'); return `<tr><td>${dt(q.createdAt)}</td><td class="mono">${esc(q.phone) || '—'}</td><td>${esc(q.opType)}</td>
+      <td class="wrap small">${q.opType === 'FREJUN_RENAME' ? esc((p.from || '—') + ' → ' + p.target) : esc(p.text || '')}</td>
+      <td><span class="pill ${q.status === 'FAILED' ? 'red' : /CONFIRMED/.test(q.status) ? 'green' : q.status === 'SUPERSEDED' ? '' : 'amber'}">${esc(q.status)}</span></td>
+      <td>${esc(q.attempts)}/${esc(q.maxAttempts)}</td><td class="small">${dt(q.nextAttemptAt || q.lastAttemptAt)}</td><td class="wrap small">${esc(q.lastError)}</td>
+      <td>${can('OPERATOR') && q.status === 'FAILED' ? `<button class="btn sm" onclick="retryOp('${q.opId}')">Retry</button>` : ''}${q.numberId ? ` <button class="btn sm" onclick="openNumber('${q.numberId}')">View</button>` : ''}</td></tr>`; }).join('')
+      : `<tr><td colspan="9">${empty('No operations yet.')}</td></tr>`}</tbody></table></div>`;
+    return;
+  }
+  const d = await call('api_history', f);
+  $('view').innerHTML = head + `
+  <div class="row" style="margin-bottom:10px">
+    <input type="search" id="hq" placeholder="Phone, value or actor" value="${esc(f.q)}" style="flex:1;min-width:200px">
+    <select id="he">${opts(d.eventTypes, f.eventType, 'All events')}</select>
+    <label class="f">From<input type="date" id="hf" value="${esc(f.from)}"></label><label class="f">To<input type="date" id="ht" value="${esc(f.to)}"></label>
+    <button class="btn" id="hGo">Apply</button></div>
+  <div class="small muted" style="margin-bottom:6px">${d.total} events${d.total > 500 ? ' (showing latest 500)' : ''} · records are never deleted</div>
+  <div class="tbl-wrap"><table><thead><tr><th>Timestamp</th><th>Number</th><th>Event</th><th>Previous value</th><th>New value</th><th>Source</th><th>Status</th><th>Actor</th><th>API response / error</th></tr></thead><tbody>
+  ${d.rows.length ? d.rows.map(h => `<tr><td>${dt(h.timestamp)}</td><td class="mono">${h.numberId ? `<a href="#" onclick="openNumber('${h.numberId}');return false">${esc(h.phone)}</a>` : '—'}</td><td class="small">${esc(h.eventType)}</td>
+    <td class="wrap small">${esc(h.previousValue)}</td><td class="wrap small">${esc(h.newValue)}</td><td class="small">${esc(h.source)}</td><td class="small">${esc(h.actionStatus)}</td><td class="small">${esc(h.actor)}</td><td class="wrap small muted">${esc(h.apiResponse)}</td></tr>`).join('')
+    : `<tr><td colspan="9">${empty('No events match.')}</td></tr>`}</tbody></table></div>`;
+  $('hGo').onclick = () => { Object.assign(f, { q: $('hq').value, eventType: $('he').value, from: $('hf').value, to: $('ht').value }); pgHistory(); };
+}
+
+function buildXlsx(res) {
+  const ws = XLSX.utils.aoa_to_sheet([res.headers, ...res.rows]);
+  for (let r = 1; r <= res.rows.length; r++) { const c = ws[XLSX.utils.encode_cell({ r, c: 0 })]; if (c) { c.t = 's'; c.z = '@'; } }
+  ws['!cols'] = res.headers.map(h => ({ wch: Math.max(14, Math.min(40, h.length + 4)) }));
+  ws['!autofilter'] = { ref: XLSX.utils.encode_range({ s: { r: 0, c: 0 }, e: { r: res.rows.length, c: res.headers.length - 1 } }) };
+  const info = XLSX.utils.aoa_to_sheet([['Number Health export', ''], ['Exported at (IST)', res.exportedAt], ['Exported by', S.boot.email], ['Mode', res.mode], ['Filters', res.filters], ['Records', String(res.count)]]);
+  info['!cols'] = [{ wch: 20 }, { wch: 80 }];
+  const wb = XLSX.utils.book_new(); XLSX.utils.book_append_sheet(wb, ws, String(res.label || 'Export').replace(/[\\\/?*\[\]:]/g, ' ').slice(0, 31)); XLSX.utils.book_append_sheet(wb, info, 'Export Info');
+  saveWorkbook(wb, res.filename);
+}
+function buildCsv(res, safe) {
+  const q = v => { v = String(v === null || v === undefined ? '' : v); return /[",\n\r]/.test(v) ? '"' + v.replace(/"/g, '""') + '"' : v; };
+  const lines = [res.headers.map(q).join(',')].concat(res.rows.map(r => r.map((v, i) => i === 0 && safe && v ? '"=""' + v + '"""' : q(v)).join(',')));
+  saveFile(res.filename, new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' }));
+}
+/* ---------- Settings ---------- */
+async function pgSettings() {
+  const d = await call('api_settings');
+  const st = s => ({ LIVE: 'green', CONNECTED: 'green', 'MANUAL SOURCE': 'amber', 'NO API': '', 'PENDING CREDENTIALS': 'amber', 'PENDING INTEGRATION': 'amber' }[s] || '');
+  $('view').innerHTML = `
+  <div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(260px,1fr));margin-bottom:14px">
+    ${d.integrations.map(i => `<div class="card"><div class="row"><b>${esc(i.name)}</b><span class="spacer"></span><span class="pill ${st(i.status)}">${esc(i.status)}</span></div><p class="small muted" style="margin:6px 0 0">${esc(i.note)}</p></div>`).join('')}
+  </div>
+  <div class="card" style="margin-bottom:14px"><h3>Credentials</h3><p class="small muted">Stored in Script Properties on the server. Values are never shown again or sent to the browser — enter a new value to replace one.</p>
+    <div class="grid">${d.secrets.map(s => `<div class="row"><div style="flex:1;min-width:220px"><b>${esc(s.key)}</b><div class="small muted">${esc(s.label)}</div></div>
+      <span class="pill ${s.configured ? 'green' : ''}">${s.configured ? 'Set ' + esc(s.hint) : 'Not set'}</span>
+      <input type="password" id="sec_${s.key}" placeholder="New value" autocomplete="new-password" style="width:260px">
+      <button class="btn sm" onclick="saveSecret('${s.key}')">Save</button>${s.configured ? `<button class="btn sm danger" onclick="saveSecret('${s.key}',true)">Clear</button>` : ''}</div>`).join('')}</div>
+    <div class="row" style="margin-top:12px"><button class="btn" id="tFJ">Test FreJun connection</button><button class="btn" id="tSL">Send Slack test message</button><span id="tOut" class="small"></span></div>
+  </div>
+  <div class="card" style="margin-bottom:14px"><h3>Truecaller API (authorised source only)</h3>
+    <p class="small muted">Set TRUECALLER_API_PROVIDER (who provides it and under which agreement), TRUECALLER_API_URL, the TC_PATH_* fields below and the TRUECALLER_API_KEY credential, test a number, then set TRUECALLER_SOURCE = API. Unofficial lookup or scraping services are refused. Any failed or unclear answer is recorded as UNKNOWN, never "not spam".</p>
+    <div class="row"><input type="text" id="tcPhone" placeholder="Number to test, e.g. 9811000001" style="width:240px"><button class="btn" id="tcGo">Test lookup</button><span id="tcOut" class="small"></span></div>
+    <pre id="tcRaw" class="small" style="white-space:pre-wrap;display:none;margin-top:8px;background:var(--bg2,#f6f7f9);padding:8px;border-radius:6px"></pre>
+  </div>
+  <div class="card" style="margin-bottom:14px"><h3>Settings</h3><div class="tbl-wrap"><table><thead><tr><th>Key</th><th>Value</th><th>Description</th><th></th></tr></thead><tbody>
+    ${d.settings.map(s => `<tr><td class="mono small">${esc(s.key)}</td><td><input type="text" id="set_${s.key}" value="${esc(s.value)}" style="width:230px"></td><td class="wrap small muted">${esc(s.description)}</td><td><button class="btn sm" onclick="saveSetting('${s.key}')">Save</button></td></tr>`).join('')}
+  </tbody></table></div></div>
+  <div class="card" style="margin-bottom:14px"><h3>FreJun call logs &amp; webhooks</h3>
+    <div class="row"><button class="btn" id="sCalls">Sync call logs now</button><button class="btn" id="sHealth">Recompute health</button><span id="sOut" class="small"></span></div>
+    <p class="small muted" style="margin-top:12px">Webhooks are optional — hourly polling is the source of truth. To enable: deploy this project a second time as a web app with <b>Who has access: Anyone</b> (that deployment only accepts token-checked webhooks; the app itself stays on your Suraasa-only URL), paste its /exec URL here, then set WEBHOOK_ENABLED = TRUE. Registering via API needs FREJUN_CLIENT_ID and FREJUN_CLIENT_SECRET; otherwise the app shows the callback URL to add in FreJun manually.</p>
+    <div class="row"><input type="text" id="whUrl" placeholder="https://script.google.com/macros/s/…/exec" style="flex:1"><button class="btn" id="whGo">Register call.summary webhook</button></div><div id="whOut" class="small" style="margin-top:6px"></div>
+  </div>
+  <div class="card" style="margin-bottom:14px"><div class="row"><h3 style="margin:0">Users &amp; roles</h3><span class="spacer"></span></div>
+    <p class="small muted">ADMIN: everything · OPERATOR: allocation, edits, exports, retries · CHECKER: daily Truecaller check · VIEWER: read only. Sign-in is the user's Suraasa Google account.</p>
+    <div class="tbl-wrap"><table><thead><tr><th>Email</th><th>Role</th><th>Active</th><th>Added</th><th></th></tr></thead><tbody>
+    ${d.users.map(u => `<tr><td>${esc(u.email)}</td><td><select id="ur_${esc(u.email)}">${opts(S.boot.enums.roles, u.role)}</select></td><td><input type="checkbox" id="ua_${esc(u.email)}" ${u.active === 'TRUE' ? 'checked' : ''}></td><td class="small muted">${esc(u.addedBy)} · ${dt(u.addedAt)}</td><td><button class="btn sm" onclick="saveUser('${esc(u.email)}')">Save</button></td></tr>`).join('')}
+    <tr><td><input type="email" id="nuE" placeholder="name@suraasa.com"></td><td><select id="nuR">${opts(S.boot.enums.roles, 'VIEWER')}</select></td><td></td><td></td><td><button class="btn sm primary" onclick="saveUser(null)">Add</button></td></tr>
+    </tbody></table></div></div>
+  <div class="card"><div class="row"><h3 style="margin:0">Schedule &amp; job runs</h3><span class="spacer"></span>
+    <span class="small muted">Triggers: ${d.triggers.length ? esc(d.triggers.join(', ')) : '<b style="color:var(--red)">none installed</b>'}</span>
+    <button class="btn sm" onclick="instTrig()">Reinstall triggers</button><button class="btn sm" onclick="runHourly()">Run scheduler now</button></div>
+    <p class="small muted">App URL for Slack links: ${esc(d.appUrl || 'deploy as web app first')}</p>
+    <div class="tbl-wrap"><table><thead><tr><th>When</th><th>Job</th><th>Status</th><th>Details</th></tr></thead><tbody>
+    ${d.runs.map(r => `<tr><td>${dt(r.startedAt)}</td><td>${esc(r.job)}</td><td><span class="pill ${r.status === 'OK' ? 'green' : r.status === 'FAILED' ? 'red' : 'amber'}">${esc(r.status)}</span></td><td class="wrap small muted">${esc(r.details)}</td></tr>`).join('') || `<tr><td colspan="4">${empty('No runs yet.')}</td></tr>`}
+    </tbody></table></div></div>`;
+  $('sCalls').onclick = async () => { $('sOut').textContent = 'Syncing…'; try { const r = await call('api_syncCalls'); $('sOut').textContent = 'Calls: ' + r.calls.status + (r.calls.days ? ' · ' + r.calls.days.map(d => d.date + ' (' + d.calls + ')').join(', ') : '') + (r.calls.errors && r.calls.errors.length ? ' · ' + r.calls.errors.join('; ') : '') + ' · health computed for ' + r.health.computed; } catch (e) { $('sOut').textContent = e.message; } };
+  $('sHealth').onclick = async () => { try { const r = await call('api_recomputeHealth'); $('sOut').textContent = 'Health computed for ' + r.computed + ' numbers (' + r.statusChanges + ' status changes)'; } catch (e) { $('sOut').textContent = e.message; } };
+  $('whGo').onclick = async () => { try { const r = await call('api_setupWebhook', $('whUrl').value); $('whOut').textContent = r.message + (r.manualCallbackUrl ? ' Manual callback URL (keep secret): ' + r.manualCallbackUrl : ''); $('whOut').style.color = r.ok ? 'var(--green)' : 'var(--amber)'; } catch (e) { $('whOut').textContent = e.message; } };
+  $('tFJ').onclick = async () => { $('tOut').textContent = 'Testing…'; try { const r = await call('api_testFrejun'); $('tOut').textContent = r.message + (r.sample ? ' Sample: ' + r.sample.map(s => s.number + ' "' + s.name + '"').join(', ') : ''); $('tOut').style.color = r.ok ? 'var(--green)' : 'var(--red)'; } catch (e) { $('tOut').textContent = e.message; } };
+  $('tcGo').onclick = async () => {
+    $('tcOut').textContent = 'Looking up…'; $('tcRaw').style.display = 'none';
+    try {
+      const r = await call('api_testTruecaller', $('tcPhone').value);
+      $('tcOut').innerHTML = '<b>' + esc(r.conclusion) + '</b> · ' + esc(r.phone) + (r.truecallerName ? ' · name "' + esc(r.truecallerName) + '"' : '') + (r.spamCategory ? ' · ' + esc(r.spamCategory) + (r.categoryRaw ? ' (API: ' + esc(r.categoryRaw) + ')' : '') : '') + (r.error ? ' · ' + esc(r.error) : '');
+      $('tcOut').style.color = r.conclusion === 'UNKNOWN' ? 'var(--amber)' : 'var(--green)';
+      if (r.raw) { $('tcRaw').textContent = r.raw; $('tcRaw').style.display = 'block'; }
+    } catch (e) { $('tcOut').textContent = e.message; $('tcOut').style.color = 'var(--red)'; }
+  };
+  $('tSL').onclick = async () => { $('tOut').textContent = 'Sending…'; try { const r = await call('api_testSlack'); $('tOut').textContent = r.message; $('tOut').style.color = r.ok ? 'var(--green)' : 'var(--red)'; } catch (e) { $('tOut').textContent = e.message; } };
+}
+async function saveSecret(k, clear) {
+  const v = clear ? '' : $('sec_' + k).value;
+  if (!clear && !v) return toast('Enter a value', true);
+  if (clear && !confirm('Clear ' + k + '?')) return;
+  try { await call('api_saveSecret', k, v); toast(clear ? 'Cleared' : 'Saved'); S.boot = await call('api_bootstrap'); pgSettings(); } catch (e) { fail(e); }
+}
+async function saveSetting(k) { try { await call('api_saveSetting', k, $('set_' + k).value); toast('Saved ' + k); S.boot = await call('api_bootstrap'); } catch (e) { fail(e); } }
+async function saveUser(email) {
+  try {
+    if (email) await call('api_saveUser', email, $('ur_' + email).value, $('ua_' + email).checked);
+    else await call('api_saveUser', $('nuE').value, $('nuR').value, true);
+    toast('Saved'); pgSettings();
+  } catch (e) { fail(e); }
+}
+async function instTrig() { try { const t = await call('api_installTriggers'); toast('Triggers: ' + t.join(', ')); pgSettings(); } catch (e) { fail(e); } }
+async function runHourly() { try { $('view').insertAdjacentHTML('afterbegin', '<div class="notice small" id="rh"><span class="spin"></span>Running scheduler…</div>'); await call('api_runHourlyNow'); toast('Scheduler ran'); pgSettings(); } catch (e) { fail(e); } }
+
+/* ---------- boot ---------- */
+call('api_bootstrap').then(b => {
+  $('boot').classList.add('hidden');
+  if (!b.authorised) { $('denied').classList.remove('hidden'); $('deniedMsg').textContent = (b.email || 'Your account') + ' is not registered in Number Health. Ask an admin to add you in Integration Settings › Users.'; return; }
+  S.boot = b; $('app').classList.remove('hidden');
+  $('whoEmail').textContent = b.email; $('whoRole').textContent = b.role;
+  go(b.role === 'CHECKER' ? 'check' : 'overview');
+}).catch(e => { $('boot').innerHTML = '<div class="notice red">' + esc(e.message) + '</div>'; });
+</script>

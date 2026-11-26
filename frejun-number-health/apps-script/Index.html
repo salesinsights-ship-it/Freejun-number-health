@@ -1,0 +1,41 @@
+<!DOCTYPE html>
+<html>
+<head>
+  <base target="_top">
+  <meta charset="utf-8">
+  <?!= include('Styles'); ?>
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.3/package/dist/xlsx.full.min.js"></script>
+</head>
+<body>
+  <div id="boot" class="loading"><span class="spin"></span>Loading Number Health…</div>
+  <div id="denied" class="hidden" style="max-width:520px;margin:12vh auto" >
+    <div class="card"><h3>Access needed</h3><p id="deniedMsg" class="muted"></p></div>
+  </div>
+  <div id="app" class="app hidden">
+    <aside class="side">
+      <div class="brand"><div class="logo">#</div><div><b>Number Health</b><small>Suraasa · Telephony</small></div></div>
+      <nav class="nav" id="nav"></nav>
+    </aside>
+    <main class="main">
+      <div class="top">
+        <h1 id="pageTitle">Overview</h1>
+        <div class="who"><div id="whoEmail"></div><div id="whoRole"></div></div>
+        <button class="btn sm" id="themeBtn" title="Toggle dark mode" aria-label="Toggle dark mode">◐</button>
+      </div>
+      <div class="content" id="view"></div>
+    </main>
+  </div>
+
+  <div class="drawer-bg" id="drawerBg"></div>
+  <aside class="drawer" id="drawer" aria-label="Number details">
+    <header><b id="drawerTitle" class="mono"></b><span class="spacer"></span><button class="btn sm" id="drawerClose">Close</button></header>
+    <div class="body" id="drawerBody"></div>
+  </aside>
+
+  <div class="modal" id="modal" role="dialog" aria-modal="true"><div class="box" id="modalBox"></div></div>
+  <div class="toast" id="toast"></div>
+
+  <?!= include('App'); ?>
+  <?!= include('Views'); ?>
+</body>
+</html>

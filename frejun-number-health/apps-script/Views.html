@@ -1,0 +1,403 @@
+<style>
+/* chart roles (validated: series-1/2 pass CVD + contrast in light and dark) */
+.viz-root{--viz-surface:var(--panel);--series-1:#2a78d6;--series-2:#eb6834;--grid:#e6e8ef;--axis:#7c8199}
+[data-theme=dark] .viz-root{--series-1:#3987e5;--series-2:#d95926;--grid:#2c2f4a;--axis:#8487a3}
+.viz-root{position:relative}
+.viz-root svg{display:block;width:100%;height:auto;overflow:visible}
+.viz-root .gridline{stroke:var(--grid);stroke-width:1}
+.viz-root .axis-label{fill:var(--ink-3);font-size:11px}
+.viz-root .val-label{fill:var(--ink-2);font-size:11px}
+.viz-root .hit{fill:transparent;cursor:default}
+.viz-root .mark:hover,.viz-root .mark.on{filter:brightness(1.12)}
+.viz-tip{position:absolute;pointer-events:none;background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:6px 9px;font-size:12px;box-shadow:var(--shadow);display:none;z-index:3;white-space:nowrap}
+.viz-tip b{font-size:13px}
+.viz-tip .k{display:inline-block;width:12px;height:2px;margin-right:6px;vertical-align:middle}
+.viz-head{display:flex;align-items:center;gap:8px;margin-bottom:8px}
+.viz-head h3{margin:0;flex:1}
+.viz-legend{display:flex;gap:12px;font-size:12px;color:var(--ink-2);margin-bottom:6px}
+.viz-legend i{display:inline-block;width:10px;height:10px;border-radius:2px;margin-right:5px;vertical-align:-1px}
+.viz-table{display:none;max-height:260px;overflow:auto}
+.viz-root.table .viz-table{display:block}.viz-root.table .viz-plot{display:none}
+.charts{grid-template-columns:repeat(auto-fit,minmax(420px,1fr))}
+@media (max-width:900px){.charts{grid-template-columns:1fr}}
+.reason{font-size:13px;line-height:1.5}
+.sig{display:inline-block;font-size:11px;padding:1px 7px;border-radius:99px;background:var(--grey-soft);margin:1px 2px}
+</style>
+<script>
+/* ---------------- tiny SVG chart kit (hover tooltip + table view on every chart) ---------------- */
+const Viz = {
+  el(tag, attrs) { const e = document.createElementNS('http://www.w3.org/2000/svg', tag); for (const k in attrs) e.setAttribute(k, attrs[k]); return e; },
+  frame(host, title, legend, tableRows, tableHead) {
+    host.innerHTML = '';
+    host.classList.add('viz-root');
+    const head = document.createElement('div'); head.className = 'viz-head';
+    const h = document.createElement('h3'); h.textContent = title; head.appendChild(h);
+    const tb = document.createElement('button'); tb.className = 'btn sm'; tb.textContent = 'Table';
+    tb.onclick = () => { host.classList.toggle('table'); tb.textContent = host.classList.contains('table') ? 'Chart' : 'Table'; };
+    head.appendChild(tb); host.appendChild(head);
+    if (legend && legend.length > 1) {
+      const lg = document.createElement('div'); lg.className = 'viz-legend';
+      legend.forEach(([name, color]) => { const s = document.createElement('span'); const i = document.createElement('i'); i.style.background = color; s.appendChild(i); s.appendChild(document.createTextNode(name)); lg.appendChild(s); });
+      host.appendChild(lg);
+    }
+    const plot = document.createElement('div'); plot.className = 'viz-plot'; host.appendChild(plot);
+    const tbl = document.createElement('div'); tbl.className = 'viz-table';
+    const t = document.createElement('table'); const thead = document.createElement('tr');
+    tableHead.forEach(x => { const th = document.createElement('th'); th.textContent = x; thead.appendChild(th); });
+    t.appendChild(thead);
+    tableRows.forEach(r => { const tr = document.createElement('tr'); r.forEach(v => { const td = document.createElement('td'); td.textContent = v === null || v === undefined ? '—' : v; tr.appendChild(td); }); t.appendChild(tr); });
+    tbl.appendChild(t); host.appendChild(tbl);
+    const tip = document.createElement('div'); tip.className = 'viz-tip'; host.appendChild(tip);
+    return { plot, tip };
+  },
+  showTip(host, tip, evt, rows) {
+    tip.innerHTML = '';
+    rows.forEach(([label, value, color], i) => {
+      const d = document.createElement('div');
+      if (color) { const k = document.createElement('span'); k.className = 'k'; k.style.background = color; d.appendChild(k); }
+      if (i === 0 && !color) { d.className = 'muted'; d.textContent = label; }
+      else { const b = document.createElement('b'); b.textContent = value; d.appendChild(b); d.appendChild(document.createTextNode('  ' + label)); }
+      tip.appendChild(d);
+    });
+    const r = host.getBoundingClientRect();
+    tip.style.display = 'block';
+    let x = evt.clientX - r.left + 12, y = evt.clientY - r.top + 12;
+    if (x + tip.offsetWidth > r.width) x = evt.clientX - r.left - tip.offsetWidth - 12;
+    tip.style.left = x + 'px'; tip.style.top = y + 'px';
+  },
+  empty(host, title, msg) { host.classList.add('viz-root'); host.innerHTML = ''; const h = document.createElement('h3'); h.textContent = title; host.appendChild(h); const p = document.createElement('div'); p.className = 'empty'; p.textContent = msg; host.appendChild(p); },
+
+  /** Single-series line with crosshair (y in %, 0..100). points: [{x:'2026-11-01', y:Number|null, n:Number}] */
+  line(host, title, points, yLabel) {
+    const pts = points.filter(p => p.y !== null && p.y !== undefined);
+    if (pts.length < 2) return Viz.empty(host, title, 'Not enough call data yet — connectivity charts fill in as FreJun call logs sync.');
+    const { plot, tip } = Viz.frame(host, title, null, points.map(p => [p.x, p.y === null ? null : p.y + '%', p.n]), ['Date', yLabel, 'Eligible calls']);
+    const W = 640, H = 220, L = 36, R = 10, T = 10, B = 26;
+    const max = Math.max(10, Math.ceil(Math.max(...pts.map(p => p.y)) / 10) * 10);
+    const sx = i => L + (W - L - R) * (points.length === 1 ? 0.5 : i / (points.length - 1));
+    const sy = v => T + (H - T - B) * (1 - v / max);
+    const svg = Viz.el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': title });
+    for (let g = 0; g <= max; g += max / 4) { svg.appendChild(Viz.el('line', { x1: L, x2: W - R, y1: sy(g), y2: sy(g), class: 'gridline' })); const tx = Viz.el('text', { x: L - 6, y: sy(g) + 4, 'text-anchor': 'end', class: 'axis-label' }); tx.textContent = Math.round(g) + '%'; svg.appendChild(tx); }
+    [0, Math.floor((points.length - 1) / 2), points.length - 1].forEach(i => { const tx = Viz.el('text', { x: sx(i), y: H - 6, 'text-anchor': i === 0 ? 'start' : i === points.length - 1 ? 'end' : 'middle', class: 'axis-label' }); tx.textContent = dt(points[i].x).replace(/ \d{4}.*/, ''); svg.appendChild(tx); });
+    let d = '', pen = false;
+    points.forEach((p, i) => { if (p.y === null) { pen = false; return; } d += (pen ? 'L' : 'M') + sx(i) + ' ' + sy(p.y); pen = true; });
+    svg.appendChild(Viz.el('path', { d, fill: 'none', stroke: 'var(--series-1)', 'stroke-width': 2, 'stroke-linejoin': 'round', 'stroke-linecap': 'round' }));
+    const last = pts[pts.length - 1], li = points.indexOf(last);
+    svg.appendChild(Viz.el('circle', { cx: sx(li), cy: sy(last.y), r: 4, fill: 'var(--series-1)', stroke: 'var(--viz-surface)', 'stroke-width': 2 }));
+    const lt = Viz.el('text', { x: sx(li) - 6, y: sy(last.y) - 9, 'text-anchor': 'end', class: 'val-label' }); lt.textContent = last.y + '%'; svg.appendChild(lt);
+    const hair = Viz.el('line', { y1: T, y2: H - B, stroke: 'var(--axis)', 'stroke-width': 1, opacity: 0 }); svg.appendChild(hair);
+    const dot = Viz.el('circle', { r: 4, fill: 'var(--series-1)', stroke: 'var(--viz-surface)', 'stroke-width': 2, opacity: 0 }); svg.appendChild(dot);
+    const hit = Viz.el('rect', { x: L, y: T, width: W - L - R, height: H - T - B, class: 'hit', tabindex: 0 }); svg.appendChild(hit);
+    const move = e => {
+      const box = svg.getBoundingClientRect(); const px = (e.clientX - box.left) * W / box.width;
+      const i = Math.max(0, Math.min(points.length - 1, Math.round((px - L) / (W - L - R) * (points.length - 1))));
+      const p = points[i]; hair.setAttribute('x1', sx(i)); hair.setAttribute('x2', sx(i)); hair.setAttribute('opacity', 1);
+      if (p.y !== null) { dot.setAttribute('cx', sx(i)); dot.setAttribute('cy', sy(p.y)); dot.setAttribute('opacity', 1); } else dot.setAttribute('opacity', 0);
+      Viz.showTip(host, tip, e, [[dt(p.x)], [yLabel, p.y === null ? 'no calls' : p.y + '%', 'var(--series-1)'], ['eligible calls', String(p.n)]]);
+    };
+    hit.addEventListener('pointermove', move);
+    hit.addEventListener('pointerleave', () => { tip.style.display = 'none'; hair.setAttribute('opacity', 0); dot.setAttribute('opacity', 0); });
+    plot.appendChild(svg);
+  },
+
+  /** Horizontal bars. rows: [{label, value, sub}] ; series-1 single colour, value label at bar end. */
+  hbar(host, title, rows, valueFmt, unitLabel) {
+    if (!rows.length) return Viz.empty(host, title, 'Nothing to show yet.');
+    const { plot, tip } = Viz.frame(host, title, null, rows.map(r => [r.label, valueFmt(r.value), r.sub || '']), ['Item', unitLabel, 'Detail']);
+    const rowH = 24, W = 640, L = 150, R = 50, H = rows.length * rowH + 6;
+    const max = Math.max(...rows.map(r => r.value), 1);
+    const svg = Viz.el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': title });
+    rows.forEach((r, i) => {
+      const y = i * rowH + 3, w = Math.max(2, (W - L - R) * r.value / max);
+      const lb = Viz.el('text', { x: L - 8, y: y + 14, 'text-anchor': 'end', class: 'axis-label' }); lb.textContent = r.label.length > 22 ? r.label.slice(0, 21) + '…' : r.label; svg.appendChild(lb);
+      const bar = Viz.el('rect', { x: L, y: y + 3, width: w, height: rowH - 8, rx: 4, fill: r.color || 'var(--series-1)', class: 'mark' }); svg.appendChild(bar);
+      const vl = Viz.el('text', { x: L + w + 6, y: y + 14, class: 'val-label' }); vl.textContent = valueFmt(r.value); svg.appendChild(vl);
+      const hit = Viz.el('rect', { x: 0, y, width: W, height: rowH, class: 'hit', tabindex: 0 });
+      hit.addEventListener('pointermove', e => { bar.classList.add('on'); Viz.showTip(host, tip, e, [[r.label], [unitLabel, valueFmt(r.value), r.color || 'var(--series-1)']].concat(r.sub ? [['', r.sub]] : [])); });
+      hit.addEventListener('pointerleave', () => { bar.classList.remove('on'); tip.style.display = 'none'; });
+      svg.appendChild(hit);
+    });
+    plot.appendChild(svg);
+  },
+
+  /** Dumbbell: previous (series-2) -> current (series-1) per row, values in %. rows: [{label, cur, prev, sub}] */
+  dumbbell(host, title, rows) {
+    if (!rows.length) return Viz.empty(host, title, 'No number has enough calls yet for a 7-day answer rate.');
+    const { plot, tip } = Viz.frame(host, title, [['This 7 days', 'var(--series-1)'], ['Previous 7 days', 'var(--series-2)']],
+      rows.map(r => [r.label, r.cur + '%', r.prev === null ? null : r.prev + '%', r.sub]), ['Number', '7-day', 'Previous 7-day', 'Trend']);
+    const rowH = 22, W = 640, L = 130, R = 40, H = rows.length * rowH + 22;
+    const max = Math.max(10, Math.ceil(Math.max(...rows.map(r => Math.max(r.cur, r.prev || 0))) / 10) * 10);
+    const sx = v => L + (W - L - R) * v / max;
+    const svg = Viz.el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': title });
+    for (let g = 0; g <= max; g += max / 4) { svg.appendChild(Viz.el('line', { x1: sx(g), x2: sx(g), y1: 0, y2: H - 18, class: 'gridline' })); const tx = Viz.el('text', { x: sx(g), y: H - 4, 'text-anchor': 'middle', class: 'axis-label' }); tx.textContent = Math.round(g) + '%'; svg.appendChild(tx); }
+    rows.forEach((r, i) => {
+      const y = i * rowH + 11;
+      const lb = Viz.el('text', { x: L - 8, y: y + 4, 'text-anchor': 'end', class: 'axis-label' }); lb.textContent = r.label; svg.appendChild(lb);
+      if (r.prev !== null) {
+        svg.appendChild(Viz.el('line', { x1: sx(r.prev), x2: sx(r.cur), y1: y, y2: y, stroke: 'var(--axis)', 'stroke-width': 2 }));
+        svg.appendChild(Viz.el('circle', { cx: sx(r.prev), cy: y, r: 4, fill: 'var(--series-2)', stroke: 'var(--viz-surface)', 'stroke-width': 2 }));
+      }
+      svg.appendChild(Viz.el('circle', { cx: sx(r.cur), cy: y, r: 5, fill: 'var(--series-1)', stroke: 'var(--viz-surface)', 'stroke-width': 2, class: 'mark' }));
+      const hit = Viz.el('rect', { x: 0, y: y - rowH / 2, width: W, height: rowH, class: 'hit', tabindex: 0 });
+      hit.addEventListener('pointermove', e => Viz.showTip(host, tip, e, [[r.label + (r.sub ? ' · ' + r.sub : '')], ['this 7 days', r.cur + '%', 'var(--series-1)'], ['previous 7 days', r.prev === null ? 'n/a' : r.prev + '%', 'var(--series-2)']]));
+      hit.addEventListener('pointerleave', () => { tip.style.display = 'none'; });
+      svg.appendChild(hit);
+    });
+    plot.appendChild(svg);
+  },
+
+  /** Grouped columns for 2 series by date. rows: [{x, a, b}] */
+  columns2(host, title, rows, names) {
+    if (!rows.length) return Viz.empty(host, title, 'No spam detections or clearances in this period.');
+    const { plot, tip } = Viz.frame(host, title, [[names[0], 'var(--series-1)'], [names[1], 'var(--series-2)']], rows.map(r => [r.x, r.a, r.b]), ['Date', names[0], names[1]]);
+    const W = 640, H = 200, L = 28, R = 8, T = 10, B = 24;
+    const max = Math.max(2, ...rows.map(r => Math.max(r.a, r.b)));
+    const slot = (W - L - R) / rows.length, bw = Math.max(3, Math.min(14, slot / 2 - 3));
+    const sy = v => T + (H - T - B) * (1 - v / max);
+    const svg = Viz.el('svg', { viewBox: `0 0 ${W} ${H}`, role: 'img', 'aria-label': title });
+    for (let g = 0; g <= max; g += Math.max(1, Math.ceil(max / 4))) { svg.appendChild(Viz.el('line', { x1: L, x2: W - R, y1: sy(g), y2: sy(g), class: 'gridline' })); const tx = Viz.el('text', { x: L - 5, y: sy(g) + 4, 'text-anchor': 'end', class: 'axis-label' }); tx.textContent = g; svg.appendChild(tx); }
+    rows.forEach((r, i) => {
+      const cx = L + slot * i + slot / 2;
+      [[r.a, 'var(--series-1)', -bw - 1], [r.b, 'var(--series-2)', 1]].forEach(([v, c, off]) => { if (v > 0) svg.appendChild(Viz.el('rect', { x: cx + off, y: sy(v), width: bw, height: Math.max(1, sy(0) - sy(v)), rx: 3, fill: c, class: 'mark' })); });
+      if (i === 0 || i === rows.length - 1 || rows.length <= 8) { const tx = Viz.el('text', { x: cx, y: H - 6, 'text-anchor': 'middle', class: 'axis-label' }); tx.textContent = dt(r.x).replace(/ \d{4}.*/, ''); svg.appendChild(tx); }
+      const hit = Viz.el('rect', { x: cx - slot / 2, y: T, width: slot, height: H - T - B, class: 'hit', tabindex: 0 });
+      hit.addEventListener('pointermove', e => Viz.showTip(host, tip, e, [[dt(r.x)], [names[0], String(r.a), 'var(--series-1)'], [names[1], String(r.b), 'var(--series-2)']]));
+      hit.addEventListener('pointerleave', () => { tip.style.display = 'none'; });
+      svg.appendChild(hit);
+    });
+    plot.appendChild(svg);
+  }
+};
+
+/* ---------------- helpers ---------------- */
+const SIGNAL_LABEL = { CONFIRMED_SPAM: 'Confirmed spam', POTENTIAL_SPAM: 'Potential spam (verify)', CONNECTIVITY_DROP: 'Connectivity drop', POOR_CONNECTIVITY: 'Poor connectivity', CONSISTENTLY_POOR: 'Consistently poor', MULTI_WEEK_DECLINE: 'Multi-week decline', LOW_ACTIVITY: 'Low activity', UNKNOWN_REPUTATION: 'Unknown reputation', VOLUME_SHIFT: 'Unusual volume', SHARP_DROP: 'Sharp drop (diagnosed)' };
+function healthPill(s) {
+  const c = { 'Healthy': 'green', 'Under Review': 'amber', 'Action Required': 'red', 'Resolution Pending': 'blue', 'Resolved': 'green', 'Unknown': '' }[s];
+  const icon = { 'Healthy': '✓ ', 'Under Review': '◔ ', 'Action Required': '! ', 'Resolution Pending': '⧗ ', 'Resolved': '✓ ', 'Unknown': '? ' }[s] || '';
+  return `<span class="pill ${c || ''}">${icon}${esc(s || 'Not scored')}</span>`;
+}
+function trendPill(t) { return `<span class="pill ${t === 'Declining' ? 'red' : t === 'Improving' ? 'green' : ''}">${t === 'Declining' ? '↘ ' : t === 'Improving' ? '↗ ' : t === 'Stable' ? '→ ' : ''}${esc(t || '—')}</span>`; }
+const pctOr = v => v === '' || v === null || v === undefined ? '—' : v + '%';
+function signals(s) { return String(s || '').split(', ').filter(String).map(x => `<span class="sig">${esc(SIGNAL_LABEL[x] || x)}</span>`).join(''); }
+
+/* ---------------- Overview ---------------- */
+async function pgOverview() {
+  const f = S.filters.ov || (S.filters.ov = { from: '', to: '', rep: '' });
+  const [d, a, nums] = await Promise.all([call('api_dashboard'), call('api_analytics', f), loadNumbers(true)]);
+  const k = d.kpi, c = d.cycle, ig = d.integrations, dq = d.dataQuality;
+  const actions = nums.filter(n => n.actionRequired).slice(0, 10);
+  const pct = c ? Math.round(100 * (+c.verified || 0) / Math.max(1, +c.total)) : 0;
+  $('view').innerHTML = `
+  <div class="grid kpis">
+    ${kpi('FreJun Numbers', k.total, '', k.assigned + ' assigned')}
+    ${kpi('Spam Numbers', k.spam, 'red', k.newSpam + ' new in ' + d.windowDays + ' days')}
+    ${kpi('Action Required', k.actionRequired, k.actionRequired ? 'red' : 'green', k.awaitingRemediation + ' awaiting remediation')}
+    ${kpi('Under Review', k.underReview, 'amber', k.connectivityAlerts + ' connectivity alerts')}
+    ${kpi('Declining Connectivity', k.declining, k.declining ? 'amber' : 'green', '7d vs previous 7d')}
+    ${kpi('Healthy', k.healthy, 'green')}
+    ${kpi('Unknown Reputation', k.unknownReputation, 'amber', 'no fresh Truecaller check')}
+    ${kpi('Cleared Spam', k.cleared, 'green')}
+  </div>
+  ${k.spamWithReps ? `<div class="notice red" style="margin-top:14px"><b>${k.spamWithReps} spam number(s) are still in use by representatives.</b> Review them in <a href="#" onclick="go('allocation');return false">Number Allocation</a> and the <a href="#" onclick="go('remediation');return false">Remediation Tracker</a>.</div>` : ''}
+  <div class="row" style="margin:16px 0 10px">
+    <label class="f">From<input type="date" id="ovFrom" value="${esc(a.from)}"></label>
+    <label class="f">To<input type="date" id="ovTo" value="${esc(a.to)}"></label>
+    <label class="f">Representative<select id="ovRep">${opts(a.reps.map(r => [r.email, r.name]), f.rep, 'All representatives')}</select></label>
+    <button class="btn" id="ovGo" style="align-self:flex-end">Apply</button>
+    <span class="spacer"></span><span class="small muted" style="align-self:flex-end">Calls synced ${dq.lastSync ? dt(dq.lastSync) : 'never'}${dq.unmatchedCalls7d ? ' · ' + dq.unmatchedCalls7d + ' calls from numbers not in the master (7d)' : ''}</span>
+  </div>
+  <div class="grid charts">
+    <div class="card" id="chFleet"></div>
+    <div class="card" id="chSpam"></div>
+    <div class="card" id="chNumbers"></div>
+    <div class="card"><div id="chRep"></div><div id="chHealth" style="margin-top:16px"></div></div>
+  </div>
+  <div class="grid two" style="margin-top:14px">
+    <div class="card"><div class="row"><h3 style="margin:0">Today's Truecaller check</h3><span class="spacer"></span>${can('CHECKER') ? `<button class="btn primary sm" onclick="go('check')">Open Daily Check</button>` : ''}</div>
+      ${c ? `<p class="muted small">Cycle ${esc(c.cycleId)} · ${esc(c.status)}</p><div class="progress"><div style="width:${pct}%"></div></div><p class="small">${esc(c.verified)} of ${esc(c.total)} verified · ${esc(c.failed)} failed/unchecked</p>` : `<p class="muted">Opens automatically at ${S.boot.monitorHour}:00 IST.</p>`}
+      <h3 style="margin-top:14px">Integrations</h3>
+      ${[['FreJun numbers & assignment', ig.frejun], ['FreJun call logs', ig.calls], ['FreJun webhooks', ig.webhook], ['Slack', ig.slack]].map(([l, ok]) => `<div class="row small" style="margin:3px 0"><span>${l}</span><span class="spacer"></span><span class="pill ${ok ? 'green' : 'amber'}">${ok ? 'On' : 'Not connected'}</span></div>`).join('')}
+      <div class="row small" style="margin:3px 0"><span>Truecaller</span><span class="spacer"></span><span class="pill amber">${ig.source === 'MANUAL' ? 'Manual check' : 'Pending'}</span></div>
+      ${dq.unmappedStatuses.length ? `<div class="notice amber small" style="margin-top:8px">Unmapped FreJun call statuses: ${esc(dq.unmappedStatuses.join(', '))} — map them in Integration Settings › STATUS_MAP.</div>` : ''}
+    </div>
+    <div class="card"><h3>Action required (${k.actions})</h3>
+      ${actions.length ? `<div class="tbl-wrap"><table><thead><tr><th>Number</th><th>Action</th><th></th></tr></thead><tbody>${actions.map(n => `<tr><td class="mono">${esc(n.phone)}</td><td class="wrap small">${esc(n.actionRequired)}</td><td><button class="btn sm" onclick="openNumber('${n.id}')">View</button></td></tr>`).join('')}</tbody></table></div>` : empty('Nothing needs attention.')}
+    </div>
+  </div>`;
+  $('ovGo').onclick = () => { f.from = $('ovFrom').value; f.to = $('ovTo').value; f.rep = $('ovRep').value; pgOverview(); };
+  Viz.line($('chFleet'), 'Fleet answer rate by day', a.fleetDaily.map(p => ({ x: p.date, y: p.rate, n: p.eligible })), 'answer rate');
+  const days = {}; a.spamTrend.forEach(s => days[s.date] = s);
+  Viz.columns2($('chSpam'), 'Spam detected vs cleared', a.spamTrend.map(s => ({ x: s.date, a: s.detected, b: s.cleared })), ['Detected', 'Cleared']);
+  const nr = a.numberRates.slice(0, 15).map(r => ({ label: r.phone.replace('+91', ''), cur: r.rate7, prev: r.ratePrev7, sub: r.trend + (r.rep ? ' · ' + r.rep : '') }));
+  Viz.dumbbell($('chNumbers'), 'Lowest 7-day answer rates (vs previous 7 days)', nr);
+  Viz.hbar($('chRep'), 'Current spam numbers by representative', a.spamByRep.map(r => ({ label: r.rep, value: r.count })), v => String(v), 'spam numbers');
+  Viz.hbar($('chHealth'), 'Number health mix', a.healthDist.filter(h => h.count).map(h => ({ label: h.status, value: h.count })), v => String(v), 'numbers');
+}
+
+/* ---------------- Number Health ---------------- */
+async function pgHealth() {
+  const d = await call('api_health');
+  const f = S.filters.health || (S.filters.health = { status: '', trend: '', q: '' });
+  const th = d.thresholds;
+  $('view').innerHTML = `
+  <div class="notice small" style="margin-bottom:14px"><b>Reputation</b> is evidence (Truecaller checks only). <b>Connectivity</b> is a risk indicator from FreJun call logs — it never marks a number as spam. Missing data is shown as Unknown and left out of scores.
+    Thresholds: min ${th.minCalls} eligible calls per 7 days · trend declining at −${th.review}% · alert at −${th.alert}% · poor below ${Math.round(th.poorRatio * 100)}% of fleet median · Truecaller result fresh for ${th.freshDays} days. ${can('ADMIN') ? '<a href="#" onclick="go(\'settings\');return false">Change thresholds</a>' : ''}</div>
+  <div class="grid kpis" style="margin-bottom:14px">${d.statuses.map(s => `<div class="card kpi" style="cursor:pointer" onclick="S.filters.health.status='${s}';pgHealth()"><div class="label">${esc(s)}</div><div class="value">${d.numbers.filter(n => (n.healthStatus || 'Unknown') === s).length}</div></div>`).join('')}</div>
+  <div class="row" style="margin-bottom:10px"><input type="search" id="hq2" placeholder="Search number or rep" value="${esc(f.q)}" style="flex:1">
+    <select id="hs">${opts(d.statuses, f.status, 'All health statuses')}</select><select id="ht2">${opts(d.trends, f.trend, 'All trends')}</select>
+    ${can('OPERATOR') ? '<button class="btn" id="hRe">Recompute now</button>' : ''}</div>
+  <div class="tbl-wrap"><table><thead><tr><th>Number</th><th>Representative</th><th>Overall</th><th>Score</th><th>Reputation</th><th>Connectivity</th><th>7d AR</th><th>Prev 7d</th><th>Trend</th><th>Signals</th><th></th></tr></thead><tbody id="hbody"></tbody></table></div>`;
+  const draw = () => {
+    const q = f.q.toLowerCase();
+    const rows = d.numbers.filter(n => (!f.status || (n.healthStatus || 'Unknown') === f.status) && (!f.trend || n.connectivityTrend === f.trend) && (!q || (n.phone + ' ' + n.repName).toLowerCase().includes(q)))
+      .sort((a, b) => HEALTH_ORDER(a) - HEALTH_ORDER(b));
+    $('hbody').innerHTML = rows.length ? rows.map(n => `<tr><td class="mono">${esc(n.phone)}</td><td>${esc(n.repName) || '—'}</td><td>${healthPill(n.healthStatus)}</td><td>${esc(n.healthScore) || '—'}</td>
+      <td>${esc(n.reputationHealth) || '—'}</td><td>${esc(n.connectivityHealth) || '—'}${n.connectivityScore !== '' ? ' <span class="muted small">(' + esc(n.connectivityScore) + ')</span>' : ''}</td>
+      <td>${pctOr(n.answerRate7d)}</td><td>${pctOr(n.answerRatePrev7d)}</td><td>${trendPill(n.connectivityTrend)}</td><td class="wrap">${signals(n.riskSignals)}${n.diagnosisCause ? '<div class="small muted" style="margin-top:4px">Drop diagnosed: <b>' + esc(n.diagnosisCause) + '</b> · ' + dt(n.diagnosisAt) + '</div>' : ''}</td>
+      <td><button class="btn sm" onclick="openNumber('${n.id}')">Why?</button></td></tr>`).join('') : `<tr><td colspan="11">${empty('No numbers match.')}</td></tr>`;
+  };
+  $('hq2').oninput = e => { f.q = e.target.value; draw(); };
+  $('hs').onchange = e => { f.status = e.target.value; draw(); };
+  $('ht2').onchange = e => { f.trend = e.target.value; draw(); };
+  if ($('hRe')) $('hRe').onclick = async () => { try { const s = await call('api_recomputeHealth'); toast('Health recomputed for ' + s.computed + ' numbers'); pgHealth(); } catch (e) { fail(e); } };
+  draw();
+}
+const HEALTH_ORDER = n => ['Action Required', 'Under Review', 'Resolution Pending', 'Unknown', 'Resolved', 'Healthy'].indexOf(n.healthStatus || 'Unknown');
+
+/* ---------------- Connectivity Analytics ---------------- */
+async function pgConnectivity() {
+  const d = await call('api_connectivity');
+  const f = S.filters.conn || (S.filters.conn = { w: 'cur7', q: '', sort: 'rateAsc' });
+  const W = { today: 'Today (so far)', yesterday: 'Yesterday', cur7: 'Last 7 days', prev7: 'Previous 7 days', d30: 'Last 30 days' };
+  const dq = d.dataQuality;
+  $('view').innerHTML = `
+  <div class="card" style="margin-bottom:14px"><h3>How metrics are calculated</h3><ul class="small" style="margin:0;padding-left:18px">
+    ${Object.entries(d.definitions).map(([k, v]) => `<li>${esc(v)}</li>`).join('')}
+    <li>Every call is attributed by its FreJun <span class="mono">virtual_number</span> — never by representative. Calls from numbers not in the master: <b>${dq.unmatchedCalls7d}</b> (last 7 days)${dq.unmatchedSample.length ? ' e.g. ' + esc(dq.unmatchedSample.join(', ')) : ''}.</li>
+    ${dq.unmappedStatuses.length ? `<li class="small" style="color:var(--amber)">Unmapped statuses (excluded until mapped): ${esc(dq.unmappedStatuses.join(', '))}</li>` : ''}
+    <li>Last call-log sync: ${dq.lastSync ? dt(dq.lastSync) : 'never — connect FreJun in Integration Settings'}</li></ul></div>
+  <div class="row" style="margin-bottom:10px"><div class="tabs" style="margin:0">${Object.entries(W).map(([k, l]) => `<button class="${f.w === k ? 'on' : ''}" onclick="S.filters.conn.w='${k}';pgConnectivity()">${l}</button>`).join('')}</div>
+    <span class="spacer"></span><input type="search" id="cq2" placeholder="Search number or rep" value="${esc(f.q)}">
+    <select id="csort">${opts([['rateAsc', 'Answer rate: lowest first'], ['rateDesc', 'Answer rate: highest first'], ['volDesc', 'Most calls first']], f.sort)}</select>
+    ${can('OPERATOR') ? '<button class="btn" id="cSync">Sync calls now</button>' : ''}</div>
+  <div class="tbl-wrap"><table><thead><tr><th>Number</th><th>Representative</th><th>Outbound</th><th>Eligible</th><th>Answered</th><th>Connected</th><th>Unanswered</th><th>Failed</th><th>Answer rate</th><th>Failed %</th><th>Talk time</th><th>Avg (answered)</th><th>Unique contacts*</th><th>Trend</th></tr></thead><tbody id="cbody"></tbody></table></div>
+  <p class="small muted">* Unique contacts per day, summed over the window. Talk time in minutes.</p>`;
+  const draw = () => {
+    const q = f.q.toLowerCase();
+    let rows = d.rows.filter(r => !q || (r.phone + ' ' + r.repName).toLowerCase().includes(q));
+    const v = r => r[f.w];
+    rows.sort((a, b) => f.sort === 'volDesc' ? ((v(b) || {}).eligible || 0) - ((v(a) || {}).eligible || 0)
+      : ((v(a) && v(a).answerRate !== null ? v(a).answerRate : 999) - (v(b) && v(b).answerRate !== null ? v(b).answerRate : 999)) * (f.sort === 'rateDesc' ? -1 : 1));
+    $('cbody').innerHTML = rows.length ? rows.map(r => { const m = v(r); return `<tr><td class="mono"><a href="#" onclick="openNumber('${r.id}');return false">${esc(r.phone)}</a></td><td>${esc(r.repName) || '—'}</td>
+      ${m ? `<td>${m.outbound}</td><td>${m.eligible}</td><td>${m.answered}</td><td>${m.connected}</td><td>${m.unanswered}</td><td>${m.failed}</td><td><b>${pctOr(m.answerRate)}</b></td><td>${pctOr(m.failedPct)}</td><td>${Math.round(m.durationSec / 60)}</td><td>${m.avgDurationSec === null ? '—' : m.avgDurationSec + ' s'}</td><td>${m.uniqueContactDays}</td>` : '<td colspan="11" class="muted">No calls synced</td>'}
+      <td>${trendPill(r.trend)}</td></tr>`; }).join('') : `<tr><td colspan="14">${empty('No numbers match.')}</td></tr>`;
+  };
+  $('cq2').oninput = e => { f.q = e.target.value; draw(); };
+  $('csort').onchange = e => { f.sort = e.target.value; draw(); };
+  if ($('cSync')) $('cSync').onclick = async () => { $('cSync').disabled = true; try { const s = await call('api_syncCalls'); toast('Call sync: ' + s.calls.status + (s.calls.days ? ' · ' + s.calls.days.length + ' day(s)' : '')); pgConnectivity(); } catch (e) { fail(e); $('cSync').disabled = false; } };
+  draw();
+}
+
+/* ---------------- Remediation Tracker ---------------- */
+async function pgRemediation() {
+  const d = await call('api_remediation');
+  const f = S.filters.rem || (S.filters.rem = { status: 'OPEN' });
+  const open = c => ['Open', 'Request Submitted', 'Awaiting Response'].includes(c.status);
+  const rows = d.cases.filter(c => f.status === 'OPEN' ? open(c) : !f.status || c.status === f.status);
+  $('view').innerHTML = `
+  <div class="notice small" style="margin-bottom:14px">A case opens automatically when a number is verified as spam. Remediation means requesting a correction and reviewing calling practices (script, calling hours, consent) — not rotating numbers or changing volumes to get around the label.</div>
+  <div class="tabs">${[['OPEN', 'Open cases'], ...d.statuses.map(s => [s, s]), ['', 'All']].map(([v, l]) => `<button class="${f.status === v ? 'on' : ''}" onclick="S.filters.rem.status='${v}';pgRemediation()">${esc(l)} (${v === 'OPEN' ? d.cases.filter(open).length : v ? d.cases.filter(c => c.status === v).length : d.cases.length})</button>`).join('')}</div>
+  <div class="tbl-wrap"><table><thead><tr><th>Case</th><th>Number</th><th>Status</th><th>Owner</th><th>Detected</th><th>Rep at detection</th><th>Submitted</th><th>Channel / ref</th><th>Response</th><th>Review</th><th></th></tr></thead><tbody>
+  ${rows.length ? rows.map(c => `<tr><td class="mono small">${esc(c.caseId)}</td><td class="mono"><a href="#" onclick="openNumber('${c.numberId}');return false">${esc(c.phone)}</a></td>
+    <td><span class="pill ${c.status === 'Resolved' ? 'green' : c.status === 'Open' ? 'red' : c.status.startsWith('Closed') ? '' : 'blue'}">${esc(c.status)}</span></td><td class="small">${esc(c.owner) || '<span class="muted">Unassigned</span>'}</td>
+    <td>${dt(c.detectedAt)}</td><td class="small">${esc(c.repAtDetection)}</td><td>${dt(c.submittedAt)}</td><td class="small">${esc(c.submissionChannel)}${c.reference ? ' · ' + esc(c.reference) : ''}</td>
+    <td class="wrap small">${esc(c.response) || '—'}</td><td class="small">${c.reviewAfter ? dt(c.reviewAfter) + (c.reviewOutcome ? ' · ' + esc(c.reviewOutcome) : '') : '—'}</td>
+    <td>${can('OPERATOR') ? `<button class="btn sm" onclick="caseModal('${c.caseId}')">Update</button>` : ''}</td></tr>`).join('') : `<tr><td colspan="11">${empty('No cases in this view.')}</td></tr>`}
+  </tbody></table></div>`;
+  S._cases = d;
+}
+function caseModal(caseId) {
+  const d = S._cases, c = d.cases.find(x => x.caseId === caseId);
+  openModal(`<h2>Remediation case <span class="mono">${esc(c.phone)}</span></h2>
+    <p class="small muted">${esc(c.evidence)}</p>
+    <div class="grid" style="grid-template-columns:1fr 1fr">
+      <label class="f">Status<select id="rcS">${opts(d.statuses, c.status)}</select></label>
+      <label class="f">Owner (email)<input type="email" id="rcO" value="${esc(c.owner || d.defaultOwner || '')}"></label>
+      <label class="f">Submission channel<select id="rcC">${opts(d.channels, c.submissionChannel, '—')}</select></label>
+      <label class="f">Reference / ticket<input type="text" id="rcR" value="${esc(c.reference)}"></label>
+      <label class="f">Request submitted on<input type="date" id="rcSub" value="${esc((c.submittedAt || '').slice(0, 10))}"></label>
+      <label class="f">Response received on<input type="date" id="rcRA" value="${esc((c.responseAt || '').slice(0, 10))}"></label>
+    </div>
+    <div class="grid" style="margin-top:10px">
+      <label class="f">Response<input type="text" id="rcRe" value="${esc(c.response)}"></label>
+      <label class="f">Calling-practice review (script, hours, consent, volume)<input type="text" id="rcP" value="${esc(c.practiceReview)}"></label>
+      <label class="f">Notes<input type="text" id="rcN" value="${esc(c.notes)}"></label>
+      <div class="row"><span class="small muted">Every change is recorded in Number History.</span><span class="spacer"></span><button class="btn" onclick="closeModal()">Cancel</button><button class="btn primary" id="rcGo">Save</button></div>
+    </div>`);
+  $('rcGo').onclick = async () => {
+    try {
+      await call('api_updateCase', caseId, { status: $('rcS').value, owner: $('rcO').value, submissionChannel: $('rcC').value, reference: $('rcR').value, submittedAt: $('rcSub').value, responseAt: $('rcRA').value, response: $('rcRe').value, practiceReview: $('rcP').value, notes: $('rcN').value });
+      closeModal(); toast('Case updated'); invalidate(); if (S.page === 'remediation') pgRemediation(); else if ($('drawer').classList.contains('open')) openNumber(c.numberId);
+    } catch (e) { fail(e); }
+  };
+}
+async function caseFromDrawer(caseId) { S._cases = await call('api_remediation'); caseModal(caseId); }
+
+/* ---------------- Export Centre (v2) ---------------- */
+function exportForm(prefix) {
+  const reps = S.reps || [];
+  const modes = S._modes || [];
+  return `<div class="grid" style="grid-template-columns:repeat(auto-fill,minmax(200px,1fr))">
+    <label class="f">Export<select id="${prefix}Mode">${opts(modes.map(m => [m.mode, m.label]), 'SPAM_ALL')}</select></label>
+    <label class="f">Format<select id="${prefix}Fmt">${opts([['xlsx', 'Excel (.xlsx)'], ['csv', 'CSV (.csv)']], 'xlsx')}</select></label>
+    <label class="f">Detected from<input type="date" id="${prefix}From"></label>
+    <label class="f">Detected to<input type="date" id="${prefix}To"></label>
+    <label class="f">Representative<select id="${prefix}Rep">${opts(reps.map(r => [r.email, r.fullName]), '', 'All')}</select></label>
+    <label class="f">Spam status<select id="${prefix}St">${opts([['TRUE', 'Spam (TRUE)'], ['FALSE', 'Not spam (FALSE)'], ['UNKNOWN', 'Unknown'], ['CLEARED', 'Cleared']], '', 'Any')}</select></label>
+    <label class="f">Number health<select id="${prefix}H">${opts(S.boot.enums.health, '', 'Any')}</select></label>
+    <label class="f">Connectivity trend<select id="${prefix}T">${opts(S.boot.enums.trends, '', 'Any')}</select></label>
+    <label class="f">Remediation status<select id="${prefix}Rm">${opts(S.boot.enums.remediation, '', 'Any')}</select></label>
+    <label class="f">Verification<select id="${prefix}V">${opts([['FRESH', 'Fresh'], ['STALE', 'Stale / failed'], ['NEVER', 'Never verified']], '', 'Any')}</select></label>
+  </div>
+  <label class="row small" style="margin-top:10px"><input type="checkbox" id="${prefix}Safe" checked> CSV: keep phone numbers as text when opened in Excel (writes ="+91…")</label>
+  <div class="row" style="margin-top:12px"><span id="${prefix}Prev" class="small muted"></span><span class="spacer"></span><button class="btn primary lg" id="${prefix}Go">⇩ Export</button></div>`;
+}
+function wireExport(prefix, after) {
+  const read = () => ({ mode: $(prefix + 'Mode').value, format: $(prefix + 'Fmt').value, safe: $(prefix + 'Safe').checked,
+    filters: Object.fromEntries(Object.entries({ dateFrom: $(prefix + 'From').value, dateTo: $(prefix + 'To').value, rep: $(prefix + 'Rep').value, spamStatus: $(prefix + 'St').value, health: $(prefix + 'H').value, trend: $(prefix + 'T').value, remediation: $(prefix + 'Rm').value, verification: $(prefix + 'V').value }).filter(([k, v]) => v)) });
+  const preview = async () => {
+    const v = read(); $(prefix + 'Prev').textContent = 'Counting…';
+    try { const p = await call('api_exportPreview', v.filters, v.mode); $(prefix + 'Prev').textContent = p.count + ' records will be exported' + (v.mode === 'SPAM_NEW' ? ' (new since ' + (p.since ? dt(p.since) : 'the first export') + ')' : ''); }
+    catch (e) { $(prefix + 'Prev').textContent = e.message; }
+  };
+  ['Mode', 'From', 'To', 'Rep', 'St', 'H', 'T', 'Rm', 'V'].forEach(k => { $(prefix + k).onchange = preview; });
+  $(prefix + 'Go').onclick = async () => {
+    const v = read(); $(prefix + 'Go').disabled = true;
+    try {
+      const res = await call('api_export', v.filters, v.mode, v.format);
+      if (v.format === 'xlsx') buildXlsx(res); else buildCsv(res, v.safe);
+      toast(res.count + ' records exported to ' + res.filename + (res.retained ? ' · copy retained' : ''));
+      if (after) after(); else preview();
+    } catch (e) { fail(e); } finally { $(prefix + 'Go').disabled = false; }
+  };
+  preview();
+}
+async function exportModal() {
+  await loadReps(); S._modes = S._modes || await call('api_exportModes');
+  openModal(`<h2>Export Spam Numbers</h2>${exportForm('xm')}<div class="row" style="margin-top:8px"><span class="spacer"></span><button class="btn" onclick="closeModal()">Close</button></div>`);
+  wireExport('xm');
+}
+async function pgExport() {
+  await loadReps(); S._modes = S._modes || await call('api_exportModes');
+  const hist = await call('api_exportHistory');
+  $('view').innerHTML = `<div class="card" style="margin-bottom:14px"><h3>Export</h3>${exportForm('xc')}</div>
+  <div class="card"><h3>Export history</h3>${hist.length ? `<div class="tbl-wrap"><table><thead><tr><th>When</th><th>User</th><th>File</th><th>Type</th><th>Records</th><th>Filters</th><th>Re-download</th></tr></thead><tbody>
+    ${hist.map(e => `<tr><td>${dt(e.timestamp)}</td><td>${esc(e.user)}</td><td>${esc(e.filename)}</td><td class="small">${esc(e.mode)}</td><td>${esc(e.recordCount)}</td><td class="wrap small muted">${esc(e.filters)}</td>
+      <td>${e.fileId ? `<button class="btn sm" onclick="redownload('${e.exportId}','xlsx')">.xlsx</button> <button class="btn sm" onclick="redownload('${e.exportId}','csv')">.csv</button><div class="small muted">until ${dt(e.retainedUntil)}</div>` : '<span class="muted small">not retained</span>'}</td></tr>`).join('')}</tbody></table></div>` : empty('No exports yet.')}</div>`;
+  wireExport('xc', () => pgExport());
+}
+async function redownload(id, fmt) {
+  try { const r = await call('api_downloadExport', id); r.filename = r.filename.replace(/\.(xlsx|csv)$/, '.' + fmt); if (fmt === 'xlsx') buildXlsx(r); else buildCsv(r, true); toast('Downloaded ' + r.filename); }
+  catch (e) { fail(e); }
+}
+</script>

@@ -1,0 +1,128 @@
+<style>
+#demoBanner{position:sticky;top:0;z-index:15;background:#fff4d6;color:#5a3d00;border-bottom:1px solid #f0d58c;padding:7px 16px;font-size:13px;display:flex;gap:10px;align-items:center;flex-wrap:wrap}
+[data-theme=dark] #demoBanner{background:#3a2e14;color:#ffd98a;border-color:#5a4520}
+#demoBanner b{font-weight:700}
+#demoBanner .spacer{flex:1}
+#demoPanel{position:fixed;right:0;top:0;bottom:0;width:min(460px,100%);background:var(--bg);border-left:1px solid var(--line);z-index:35;transform:translateX(105%);transition:transform .2s;display:flex;flex-direction:column;visibility:hidden}
+#demoPanel.open{transform:none;visibility:visible;box-shadow:-8px 0 30px rgba(0,0,0,.25)}
+#demoPanel header{padding:12px 14px;border-bottom:1px solid var(--line);background:var(--panel);display:flex;gap:8px;align-items:center}
+#demoPanel .dtabs{display:flex;gap:4px;padding:8px 10px;flex-wrap:wrap;border-bottom:1px solid var(--line);background:var(--panel)}
+#demoPanel .dtabs button{border:1px solid var(--line);background:var(--panel);border-radius:99px;padding:5px 10px;font-size:12px;cursor:pointer}
+#demoPanel .dtabs button.on{background:var(--brand);color:var(--brand-ink);border-color:var(--brand)}
+#demoBody{padding:12px 14px;overflow:auto;flex:1;font-size:13px}
+.slackmsg{border:1px solid var(--line);border-radius:10px;padding:8px 10px;margin-bottom:8px;background:var(--panel)}
+.slackmsg .t{font-weight:700;margin-bottom:4px}
+.slackmsg .f{display:grid;grid-template-columns:1fr 1fr;gap:3px 10px;font-size:12px}
+.slackmsg .f div b{display:block;color:var(--ink-3);font-weight:600;font-size:11px}
+.dlist li{margin:6px 0}
+#demoSave{position:fixed;inset:0;background:rgba(10,12,30,.45);z-index:40;display:none;place-items:center;padding:16px}
+#demoSave.open{display:grid}
+#demoSave .box{background:var(--panel);border-radius:14px;max-width:760px;width:100%;max-height:85vh;overflow:auto;padding:18px;border:1px solid var(--line)}
+</style>
+<div id="demoSave"><div class="box" id="demoSaveBox"></div></div>
+<aside id="demoPanel" aria-label="Demo tools">
+  <header><b>Demo tools</b><span class="spacer" style="flex:1"></span><span class="small muted" id="demoClock"></span><button class="btn sm" id="demoClose">Close</button></header>
+  <div class="dtabs" id="demoTabs"></div>
+  <div id="demoBody"></div>
+</aside>
+<script>
+{
+  const BE = window.__BE;
+  const DT = { tab: 'guide' };
+  const banner = document.createElement('div');
+  banner.id = 'demoBanner';
+  banner.innerHTML = '<span><b>Test preview</b> — the real app code running on simulated FreJun, Truecaller and Slack data. Nothing here touches live systems; reloading starts fresh.</span><span class="spacer"></span><span id="demoWho" class="small"></span><button class="btn sm primary" id="demoOpen">Demo tools</button>';
+  document.body.insertBefore(banner, document.body.firstChild);
+  const H = s => String(s === null || s === undefined ? '' : s).replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  // Sandboxed viewers refuse confirm/prompt: auto-accept so every flow can be tested.
+  window.confirm = () => true;
+  window.prompt = (m, d) => (d !== undefined && d !== '' ? d : 'Demo note');
+  // Exports: use the page's download capability when available, else show the file.
+  window.saveFile = async function (filename, blob) {
+    try {
+      const dl = window.claude && window.claude.use ? await window.claude.use('downloads') : null;
+      if (dl) { await dl.save({ filename, data: blob }); return; }
+    } catch (e) { /* fall through */ }
+    try {
+      const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = filename; document.body.appendChild(a); a.click(); setTimeout(() => a.remove(), 500);
+    } catch (e) { /* ignore */ }
+    let preview = '';
+    if (/\.csv$/.test(filename)) preview = await blob.text();
+    else if (typeof XLSX !== 'undefined') { const wb = XLSX.read(new Uint8Array(await blob.arrayBuffer()), { type: 'array' }); preview = XLSX.utils.sheet_to_csv(wb.Sheets[wb.SheetNames[0]]); }
+    $('demoSaveBox').innerHTML = `<h2 style="margin-top:0">${H(filename)}</h2><p class="small muted">If your browser blocked the download, this is the file's content (first sheet as CSV).</p>
+      <pre style="max-height:50vh;overflow:auto;font-size:12px;background:var(--panel-2);padding:10px;border-radius:8px">${H(preview.slice(0, 20000))}</pre>
+      <div class="row"><button class="btn" id="dsCopy">Copy CSV</button><span class="spacer"></span><button class="btn primary" id="dsClose">Close</button></div>`;
+    $('demoSave').classList.add('open');
+    $('dsClose').onclick = () => $('demoSave').classList.remove('open');
+    $('dsCopy').onclick = () => navigator.clipboard.writeText(preview).then(() => toast('Copied'), () => toast('Copy blocked by the browser', true));
+  };
+  const nums = () => BE.SIM.order.map(id => BE.SIM.vns[id]);
+  const userOf = id => BE.SIM.users.find(u => u.user_id === id);
+  const clock = () => BE.clock();
+  async function refreshApp() { S.boot = await call('api_bootstrap'); if (!S.boot.authorised) return; $('whoEmail').textContent = S.boot.email; $('whoRole').textContent = S.boot.role; invalidate(); renderNav(); if (!PAGES.find(p => p.id === S.page && (!p.min || can(p.min)))) S.page = 'overview'; go(S.page); }
+  async function act(fn, msg) { try { const r = BE.demo(fn); if (msg) toast(typeof msg === 'function' ? msg(r) : msg); await refreshApp(); renderPanel(); } catch (e) { toast(e.message, true); } }
+
+  const TABS = [['guide', 'What to test'], ['clock', 'Clock & role'], ['tc', 'Truecaller app'], ['slack', 'Slack'], ['frejun', 'FreJun account'], ['api', 'API log']];
+  function renderPanel() {
+    $('demoClock').textContent = clock();
+    $('demoWho').textContent = 'Signed in as ' + BE.DEMO.user + ' · ' + clock();
+    $('demoTabs').innerHTML = TABS.map(([k, l]) => `<button class="${DT.tab === k ? 'on' : ''}" data-t="${k}">${l}${k === 'slack' ? ' (' + BE.DEMO.slack.length + ')' : ''}</button>`).join('');
+    $('demoTabs').querySelectorAll('button').forEach(b => b.onclick = () => { DT.tab = b.dataset.t; renderPanel(); });
+    const body = $('demoBody');
+    if (DT.tab === 'guide') {
+      body.innerHTML = `<p>Today is <b>${H(clock())}</b>. 24 FreJun numbers, 6 reps, 3 weeks of call logs. <b>Full automation is on</b>: Truecaller is looked up through a <i>simulated</i> authorised API, and SPAM_ACTION = AUTO_SWAP.</p>
+      <ol class="dlist">
+        <li><b>What already happened at 10:05</b> (Slack tab): three numbers lost connectivity because they are spam → each was checked on Truecaller, replaced automatically, and the rep was told in the <i>reps group</i> why and what the new number is.</li>
+        <li><b>Drop that is NOT spam:</b> +919811010185 fell from ~35% to ~9% → Truecaller says not spam → number <b>kept</b>; likely cause: carrier failures. Open it → <i>Connectivity drop — diagnosis</i>.</li>
+        <li><b>Tomorrow:</b> Clock tab → <i>Next day 7 AM</i>. The daily Truecaller run happens on its own; +919811010111 (Neha) turns spam → swapped automatically, Neha notified.</li>
+        <li><b>Per-rep limit:</b> then, in the <i>Truecaller app</i> tab, make Neha's new number spam and <i>Run next hour</i> until calls start (9 AM onwards; numbers that are calling are re-checked every 2 h here). Third swap in 30 days → auto-swap <b>pauses</b> and Sales Ops is asked to review calling practice.</li>
+        <li><b>Pool protection:</b> make an unassigned number spam. It is caught at the next 7 AM run, or the moment it would be handed out as a replacement (every replacement is checked live first), and quarantined.</li>
+        <li><b>Settings › Truecaller API:</b> test-look-up any number and see exactly what the app would conclude. Try <i>TRUECALLER_SOURCE = MANUAL</i> to go back to the Daily Check.</li>
+        <li><b>FreJun account tab:</b> the reps moved to their new numbers; the spam numbers have no user.</li>
+        <li><b>Roles &amp; exports:</b> switch to Checker or Viewer; Export Centre → any of the 5 reports.</li>
+      </ol>
+      <p class="small muted">The Truecaller API here is simulated. In production it must be an official Truecaller API or an authorised partner; the app refuses consumer/scraping endpoints.</p>`;
+    } else if (DT.tab === 'clock') {
+      body.innerHTML = `<p>Now: <b>${H(clock())}</b></p>
+      <div class="row" style="margin-bottom:8px"><button class="btn" id="dHour">Run next hour (scheduler)</button><button class="btn" id="dNoon">Jump to 12:00 (close check)</button><button class="btn primary" id="dDay">Next day 7 AM</button></div>
+      <p class="small muted">The hourly scheduler syncs FreJun numbers and call logs, recomputes health, opens/closes the daily check and retries queued work — exactly as the real trigger does.</p>
+      <h3>Sign in as</h3><div class="row">${['admin', 'operator', 'checker', 'viewer'].map(r => `<button class="btn ${BE.DEMO.user.startsWith(r) ? 'primary' : ''}" data-u="${r}@suraasa.com">${r[0].toUpperCase() + r.slice(1)}</button>`).join('')}</div>`;
+      $('dHour').onclick = () => act('hour', 'Ran the scheduler for the next hour');
+      $('dNoon').onclick = () => act('noon', 'Check closed at 12:00 — see Slack for the summary');
+      $('dDay').onclick = () => act('day', 'Moved to the next day, 7 AM');
+      body.querySelectorAll('[data-u]').forEach(b => b.onclick = () => { BE.DEMO.user = b.dataset.u; refreshApp(); renderPanel(); });
+    } else if (DT.tab === 'tc') {
+      const today = BE.SIM.ymdOf(BE.DEMO.now);
+      body.innerHTML = `<p class="small muted">What Truecaller shows today for each number (simulated). The app reads this automatically through the simulated API: daily at 7 AM, for new numbers, for numbers calling today (every 2 h in this demo), before handing out a replacement, and when connectivity drops.</p>
+      <div class="tbl-wrap"><table><thead><tr><th>Number</th><th>Truecaller shows</th><th></th></tr></thead><tbody>
+      ${nums().map(v => { const t = BE.SIM.tcOn(v.number, today); return `<tr><td class="mono">+91${H(v.number)}</td><td>${t.spam ? '<span class="pill red">Spam</span> ' : ''}${H(t.name)}${t.category ? ' <span class="small muted">' + H(t.category) + '</span>' : ''}</td>
+        <td><button class="btn sm" data-flip="${H(v.number)}" data-s="${t.spam ? '0' : '1'}">${t.spam ? 'Clear' : 'Make spam'}</button></td></tr>`; }).join('')}</tbody></table></div>`;
+      body.querySelectorAll('[data-flip]').forEach(b => b.onclick = () => { BE.SIM.markTruecaller(b.dataset.flip, b.dataset.s === '1', b.dataset.s === '1' ? 'Promo Caller' : 'Suraasa', b.dataset.s === '1' ? 'Telemarketing' : ''); toast('Truecaller label changed (simulated). Run the next hour to let the app pick it up.'); renderPanel(); });
+    } else if (DT.tab === 'slack') {
+      const chan = DT.chan || 'all';
+      const list = BE.DEMO.slack.filter(m => chan === 'all' || m.channel === chan);
+      body.innerHTML = `<div class="row" style="margin-bottom:8px">${[['all', 'All'], ['ops', '#frejun-number-health'], ['reps', 'Reps group']].map(([k, l]) => `<button class="btn sm ${chan === k ? 'primary' : ''}" data-ch="${k}">${l} (${k === 'all' ? BE.DEMO.slack.length : BE.DEMO.slack.filter(m => m.channel === k).length})</button>`).join('')}</div>` + (list.length ? list.map(m => {
+        const blocks = m.payload.blocks || [];
+        const fields = blocks.filter(x => x.type === 'section').flatMap(x => x.fields || []).map(f => { const [k, ...v] = f.text.split('\n'); return `<div><b>${H(k.replace(/\*/g, ''))}</b>${H(v.join(' ').replace(/[`*]/g, ''))}</div>`; }).join('');
+        const text = blocks.filter(x => x.type === 'section' && x.text).map(x => H(x.text.text).replace(/&lt;@(U[A-Z0-9]+)&gt;/g, '<span class="pill">@$1</span>').replace(/\*([^*]+)\*/g, '<b>$1</b>').replace(/`([^`]+)`/g, '<span class="mono">$1</span>').replace(/\n/g, '<br>')).join('');
+        return `<div class="slackmsg"><div class="small muted">${H(m.at)} · ${m.channel === 'reps' ? 'Reps group' : '#frejun-number-health'}</div>${text ? `<div style="font-size:13px">${text}</div>` : `<div class="t">${H(m.payload.text)}</div><div class="f">${fields}</div>`}</div>`;
+      }).join('') : empty('No messages yet.'));
+      body.querySelectorAll('[data-ch]').forEach(b => b.onclick = () => { DT.chan = b.dataset.ch; renderPanel(); });
+    } else if (DT.tab === 'frejun') {
+      body.innerHTML = `<p class="small muted">The simulated FreJun account. Outbound user = who can dial from the number. FreJun's own label never changes (no rename API).</p>
+      <div class="tbl-wrap"><table><thead><tr><th>Number</th><th>FreJun label</th><th>Outbound user</th><th>Change in FreJun</th></tr></thead><tbody>
+      ${nums().map(v => `<tr><td class="mono">+91${H(v.number)}</td><td class="small">${H(v.name)}</td><td class="small">${v.outbound_user_ids.map(u => H(userOf(u).first_name + ' ' + userOf(u).last_name)).join(', ') || '<span class="muted">none</span>'}</td>
+        <td><select data-vn="${H(v.number)}"><option value="">—</option>${BE.SIM.users.map(u => `<option value="${u.user_id}">${H(u.first_name)}</option>`).join('')}<option value="__none">Remove</option></select></td></tr>`).join('')}</tbody></table></div>
+      <p class="small muted">Changing a user here simulates someone editing FreJun directly; the portal picks it up on the next hourly sync.</p>`;
+      body.querySelectorAll('[data-vn]').forEach(s => s.onchange = () => { if (!s.value) return; BE.SIM.addFrejunUserManually(s.dataset.vn, s.value === '__none' ? '' : s.value); toast('Changed in FreJun (simulated). Run the next hour to sync.'); renderPanel(); });
+    } else if (DT.tab === 'api') {
+      body.innerHTML = `<p class="small muted">Calls the app made to the simulated FreJun and Truecaller APIs (newest first).</p><div class="tbl-wrap"><table><thead><tr><th>When</th><th>Call</th><th>Status</th></tr></thead><tbody>
+      ${BE.DEMO.fetchLog.filter(x => x.url.indexOf('hooks.slack') < 0).slice(0, 80).map(x => `<tr><td class="small">${H(x.at)}</td><td class="mono small" style="white-space:normal">${H(x.method + ' ' + decodeURIComponent(x.url).slice(0, 110))}</td><td>${H(x.code)}</td></tr>`).join('')}</tbody></table></div>`;
+    }
+  }
+  window.__demoSlackChanged = () => { if ($('demoPanel').classList.contains('open')) renderPanel(); else $('demoWho').textContent = 'Signed in as ' + BE.DEMO.user + ' · ' + clock(); };
+  $('demoOpen').onclick = () => { $('demoPanel').classList.add('open'); renderPanel(); };
+  $('demoClose').onclick = () => $('demoPanel').classList.remove('open');
+  renderPanel();
+}
+</script>
